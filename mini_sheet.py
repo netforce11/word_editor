@@ -366,7 +366,8 @@ class _Parser:
                     self.take()
                     args.append(self.expr())
             self.take(')')
-            return float(fn(args))
+            r = fn(args)
+            return float(r) if isinstance(r, (int, float)) else r
         if v == '(':
             r = self.expr()
             self.take(')')
@@ -446,6 +447,47 @@ def _optfee_args(a):
 
 
 FUNCS['OPTFEE'] = lambda a: option_fee(*_optfee_args(a))
+
+
+def option_warnings(lang, broker, product, qty, ratio, buy_prem, sell_prem=None):
+    """수수료/배정 경고 문장 목록. 앞 글자: 🔴 빨강 / 🟠 주황 / 🟡 노랑"""
+    en = bool(lang)
+    bk, pk = _broker_kind(broker), _product_kind(product)
+    out = []
+    if ratio > 0.10:
+        out.append(f"🔴 Fee ratio {ratio*100:.1f}% > 10% — recheck cost vs. profit" if en else
+                   f"🔴 수수료 비중 {ratio*100:.1f}% (10% 초과) — 비용 대비 수익 재검토 권장")
+    if bk in ('tiered', 'fixed') and qty > 0:
+        legs = [p for p in (buy_prem, sell_prem) if p is not None]
+        for p in legs:
+            rate = 0.65 if bk == 'fixed' else 0.25 if p < 0.05 else 0.50 if p < 0.10 else 0.65
+            if rate * qty < 1.00:
+                need = int(-(-1.00 // rate))
+                out.append(
+                    f"🟠 IBKR $1.00 minimum per order applies (${rate*qty:.2f} → $1.00); use {need}+ contracts"
+                    if en else
+                    f"🟠 주문당 최소 수수료 $1.00 적용 (계산값 ${rate*qty:.2f} → $1.00), {need}계약 이상이면 해제")
+                break
+    if bk == 'tiered' and any(p is not None and 0 < p < 0.05 for p in (buy_prem, sell_prem)):
+        out.append("🟡 Premium < $0.05: $0.25 minimum commission tier (fee share rises)" if en else
+                   "🟡 프리미엄 $0.05 미만: 최저 커미션 $0.25 고정 구간 (수수료 비중 상승)")
+    if sell_prem is not None and pk == 'ETF' and 0 < sell_prem <= 0.10:
+        out.append("🟠 SPY short leg ≤ $0.10: early assignment risk (esp. near ex-dividend)" if en else
+                   "🟠 SPY 매도 다리 $0.10 이하: 조기 배정 위험 (배당락 임박 시 특히 주의)")
+    if not out:
+        out.append("✅ No fee warnings" if en else "✅ 수수료 경고 없음")
+    return "\n".join(out)
+
+
+def _optwarn_args(a):
+    if not 6 <= len(a) <= 7:
+        raise FormulaError("OPTWARN(언어, 브로커, 상품, 수량, 수수료비중, 매수프리미엄[, 매도프리미엄])")
+    v = [x[0] if isinstance(x, list) and x else x for x in a]
+    num = _Parser.num
+    return [num(v[0]), v[1], v[2], num(v[3]), num(v[4]), num(v[5])] + ([num(v[6])] if len(v) == 7 else [])
+
+
+FUNCS['OPTWARN'] = lambda a: option_warnings(*_optwarn_args(a))
 
 
 FEE_NOTES_KO = [
@@ -534,6 +576,9 @@ def option_template(strategy, top):
     if spread:
         add("calc", "최대 이익", f"=({width}-{B('순 프리미엄')})*{unit}-{B('총 수수료')}", "$")
 
+    warn_args = f"0,{B('브로커')},{B('상품')},{B('수량')},{B('수수료 비중')},{B('매수 프리미엄')}"
+    if spread:
+        warn_args += f",{B('매도 프리미엄')}"
     cells, styles = {}, {}
     all_rows = rows + calc
     for i, (st, label, val, note) in enumerate(all_rows):
@@ -547,7 +592,10 @@ def option_template(strategy, top):
         if note:
             cells[f"C{r}"] = note
             styles[f"C{r}"] = 'note'
-    r = top + len(all_rows) + 1             # 한 줄 띄우고 설명/주의사항
+    r = top + len(all_rows) + 1             # 바로 아래: 자동 경고 줄
+    cells[f"A{r}"] = f"=OPTWARN({warn_args})"
+    styles[f"A{r}"] = 'warn'
+    r += 1                                  # 한 줄 띄우고 설명/주의사항
     for line in FEE_NOTES_KO:
         r += 1
         cells[f"A{r}"] = line
@@ -755,7 +803,8 @@ class MiniSheetWidget(QWidget):
         top = (max(used) + 2) if used else 0
         cells, styles = option_template(strategy, top)
         if self.lang == 'en':
-            cells = {k: (translate_label(v, True) if styles.get(k) in ('title', 'label', 'note', 'memo') else v)
+            cells = {k: (translate_label(v, True) if styles.get(k) in ('title', 'label', 'note', 'memo') else
+                         v.replace('=OPTWARN(0,', '=OPTWARN(1,') if styles.get(k) == 'warn' else v)
                      for k, v in cells.items()}
         for k, v in cells.items():
             self.sheet.set(k, v)
@@ -775,6 +824,10 @@ class MiniSheetWidget(QWidget):
             raw = self.sheet.cells.get(ref)
             if raw and st in ('title', 'label', 'note', 'memo') and not raw.startswith('='):
                 self.sheet.set(ref, translate_label(raw, to_en))
+        for ref, st in self.styles.items():                # 경고 문장 언어
+            raw = self.sheet.cells.get(ref, '')
+            if st == 'warn' and raw.startswith('=OPTWARN('):
+                self.sheet.set(ref, '=OPTWARN(' + ('1' if to_en else '0') + raw[len('=OPTWARN(') + 1:])
         self.lang = 'en' if to_en else 'ko'
         self.btn_lang.setText("🌐 한글" if to_en else "🌐 English")
         self._fill(); self._show_current()
@@ -800,6 +853,12 @@ class MiniSheetWidget(QWidget):
                     self.table.setSpan(r, 0, 1, 4)        # A~D 에 걸쳐 표시
                     n = len(_wrap(self.sheet.cells[ref]).split('\n'))
                     self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * n + 8)
+            elif st == 'warn' and ref in self.sheet.cells:
+                r, c = split_ref(ref)
+                v = self.sheet.value(ref)
+                lines = sum(len(_wrap(x).split('\n')) for x in str(v).split('\n'))
+                self.table.setSpan(r, 0, 1, 4)
+                self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * lines + 10)
             elif st == 'title' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
                 if c == 0: self.table.setSpan(r, 0, 1, 3)
@@ -814,13 +873,15 @@ class MiniSheetWidget(QWidget):
                 pct = raw.endswith('%') and not raw.startswith('=') and isinstance(v, float)
                 if st == 'memo':
                     it.setText(_wrap(raw))                    # 긴 설명은 여러 줄로
+                elif st == 'warn':
+                    it.setText('\n'.join(_wrap(x) for x in str(v).split('\n')))
                 elif st == 'pct' and isinstance(v, float):
                     it.setText(f"{v * 100:.1f}%")
                 else:
                     it.setText(raw if pct else fmt_value(v))     # 50% 는 그대로 50% 로 표시
                 is_num = isinstance(v, (int, float))
-                it.setTextAlignment((Qt.AlignRight if is_num else Qt.AlignLeft) |
-                                    (Qt.AlignTop if st == 'memo' else Qt.AlignVCenter))
+                it.setTextAlignment((Qt.AlignRight if is_num and st != 'warn' else Qt.AlignLeft) |
+                                    (Qt.AlignTop if st in ('memo', 'warn') else Qt.AlignVCenter))
                 err = isinstance(v, str) and v.startswith('#오류')
                 color = '#c62828' if err else '#1a56db' if raw.startswith('=') else \
                         '#888' if st == 'note' else '#444' if st == 'memo' else '#000'
@@ -828,9 +889,16 @@ class MiniSheetWidget(QWidget):
                     label = self.sheet.cells.get(f"A{r + 1}", '')
                     if label in PNL_LABELS and v:
                         color = '#c62828' if v > 0 else '#1565c0'   # 이익 빨강 / 손실 파랑
+                bg = STYLE_BG.get(st)
+                if st == 'warn' and isinstance(v, str):        # 가장 심한 경고 색으로
+                    color, bg = ('#c62828', '#fdecea') if '🔴' in v else \
+                                ('#e65100', '#fff3e0') if '🟠' in v else \
+                                ('#8d6e00', '#fffde7') if '🟡' in v else ('#2e7d32', '#e8f5e9')
+                if st == 'pct' and isinstance(v, float) and v > 0.10:
+                    color, bg = '#c62828', '#fdecea'               # 수수료 비중 10% 초과 → 빨강
                 it.setForeground(QColor(color))
-                it.setBackground(QColor(STYLE_BG[st]) if st in STYLE_BG else QColor(0, 0, 0, 0))
-                it.setFont(bold if st in ('title', 'calc', 'pct') or
+                it.setBackground(QColor(bg) if bg else QColor(0, 0, 0, 0))
+                it.setFont(bold if st in ('title', 'calc', 'pct', 'warn') or
                            (st == 'memo' and raw.startswith('[')) else QFont())
                 it.setToolTip(raw if raw.startswith('=') or err or st == 'memo' else '')
         self._updating = False
