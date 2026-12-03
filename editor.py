@@ -127,15 +127,184 @@ class MarkCalendar(QCalendarWidget):
             painter.restore()
 
 
+class FoldGutter(QWidget):
+    """왼쪽 본문 옆 좁은 띠: 날짜 헤더마다 ▼(펼침) / ▶(접힘) 표시, 클릭하면 접기/펴기"""
+    W = 18
+
+    def __init__(self, ed):
+        super().__init__(ed)
+        self.ed = ed
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("날짜 섹션 접기 / 펴기 (Ctrl+Shift+F)")
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setPen(QColor("#1a73e8"))
+        f = p.font(); f.setPointSize(8); p.setFont(f)
+        for b, top, h in self.ed._header_rows():
+            p.drawText(QRectF(0, top, self.width(), h), Qt.AlignCenter,
+                       "▶" if self.ed.is_folded(b) else "▼")
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton: return
+        for b, top, h in self.ed._header_rows():
+            if top <= e.y() < top + h:
+                self.ed.toggle_fold(b)
+                return
+
+
 class EditorWidget(QTextEdit):
     def __init__(self, parent_win, role='left'):
         super().__init__()
         self.win  = parent_win
         self.role = role   # 'left' | 'right'
+        if role == 'left':
+            self._init_folding()
+
+    # ── 날짜 섹션 접기 / 펴기 (왼쪽 본문) ─────────────────────────
+    #  접힘 상태는 QTextBlock.setVisible 로만 표현 (따로 저장하는 자료 없음,
+    #  파일에도 저장되지 않음 → 다시 열면 모두 펼쳐진 상태)
+    def _init_folding(self):
+        self._gutter = FoldGutter(self)
+        self.setViewportMargins(FoldGutter.W, 0, 0, 0)
+        self.verticalScrollBar().valueChanged.connect(self._gutter.update)
+        self.textChanged.connect(self._gutter.update)
+        self.cursorPositionChanged.connect(self._reveal_cursor)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.role == 'left':
+            vp = self.viewport().geometry()
+            self._gutter.setGeometry(vp.left() - FoldGutter.W, vp.top(),
+                                     FoldGutter.W, vp.height())
+
+    @staticmethod
+    def _is_header(block):
+        return parse_date_key(block.text()) is not None
+
+    @staticmethod
+    def _is_section_end(block):
+        return EditorWidget._is_header(block) or block.text().strip() == '/===/'
+
+    def _section_body(self, header):
+        """헤더 다음 줄부터 다음 날짜 헤더 또는 /===/ 직전까지"""
+        b = header.next()
+        while b.isValid() and not self._is_section_end(b):
+            yield b
+            b = b.next()
+
+    def header_for(self, block):
+        """block이 속한 날짜 헤더 (위쪽으로 가장 가까운 헤더, /===/ 넘으면 없음)"""
+        b = block
+        while b.isValid():
+            if self._is_header(b): return b
+            if b.text().strip() == '/===/' and b != block: return None
+            b = b.previous()
+        return None
+
+    def is_folded(self, header):
+        n = header.next()
+        return n.isValid() and not self._is_section_end(n) and not n.isVisible()
+
+    def set_folded(self, header, fold):
+        body = list(self._section_body(header))
+        if not body: return False
+        for b in body:
+            b.setVisible(not fold)
+        start = body[0].position()
+        end   = body[-1].position() + body[-1].length()
+        doc = self.document()
+        doc.markContentsDirty(start, min(end, doc.characterCount()) - start)
+        if fold and start <= self.textCursor().position() < end:
+            c = QTextCursor(header); c.movePosition(QTextCursor.EndOfBlock)
+            self.setTextCursor(c)
+        self.viewport().update(); self._gutter.update()
+        return True
+
+    def toggle_fold(self, header):
+        fold = not self.is_folded(header)
+        if self.set_folded(header, fold):
+            self.win.statusBar().showMessage(
+                f"{parse_date_key(header.text())} {'접음' if fold else '펼침'}", 1500)
+
+    def toggle_fold_at_cursor(self):
+        h = self.header_for(self.textCursor().block())
+        if h is None:
+            self.win.statusBar().showMessage("커서가 날짜 섹션 안에 있지 않습니다.", 2000)
+            return
+        self.toggle_fold(h)
+
+    def fold_all(self, fold):
+        b = self.document().begin(); n = 0
+        while b.isValid():
+            if self._is_header(b) and self.set_folded(b, fold): n += 1
+            b = b.next()
+        self.win.statusBar().showMessage(
+            f"날짜 섹션 {n}개 {'모두 접음' if fold else '모두 펼침'}", 2000)
+
+    def _reveal_cursor(self):
+        """검색·이동 등으로 커서가 접힌 곳에 들어가면 그 섹션을 펼침"""
+        b = self.textCursor().block()
+        if b.isVisible(): return
+        h = self.header_for(b)
+        if h is not None and self.set_folded(h, False): return
+        # 헤더가 지워져 짝을 잃은 숨은 줄 → 그 줄들만 다시 보이기
+        lo = b
+        while lo.previous().isValid() and not lo.previous().isVisible(): lo = lo.previous()
+        hi = b
+        while hi.next().isValid() and not hi.next().isVisible(): hi = hi.next()
+        x = lo
+        while True:
+            x.setVisible(True)
+            if x == hi: break
+            x = x.next()
+        self.document().markContentsDirty(lo.position(), hi.position() + hi.length() - lo.position() - 1)
+        self.viewport().update(); self._gutter.update()
+
+    def _header_rows(self):
+        """화면에 보이는 날짜 헤더: (block, 첫 줄 y, 줄 높이) — 뷰포트 좌표"""
+        off = self.verticalScrollBar().value()
+        h   = self.viewport().height()
+        b = self.cursorForPosition(QPoint(0, 0)).block()
+        while b.isValid():
+            if b.isVisible():
+                lay = b.layout()
+                y0 = lay.position().y() - off
+                if y0 > h: break
+                if lay.lineCount() and self._is_header(b):
+                    line = lay.lineAt(0)
+                    yield b, y0 + line.y(), line.height()
+            b = b.next()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.role != 'left': return
+        # 접힌 헤더 끝에 "⋯ N줄" 표시
+        p = None
+        hoff = self.horizontalScrollBar().value()
+        voff = self.verticalScrollBar().value()
+        for b, _, _ in self._header_rows():
+            if not self.is_folded(b): continue
+            if p is None:
+                p = QPainter(self.viewport()); p.setPen(QColor("#999"))
+                f = p.font(); f.setPointSize(10); f.setItalic(True); p.setFont(f)
+            n = sum(1 for _ in self._section_body(b))
+            lay = b.layout(); line = lay.lineAt(lay.lineCount() - 1)
+            x = lay.position().x() + line.x() + line.naturalTextWidth() + 10 - hoff
+            y = lay.position().y() + line.y() - voff
+            p.drawText(QRectF(x, y, 200, line.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                       f"⋯ {n}줄 접힘")
 
     def keyPressEvent(self, e):
         # 왼쪽 에디터에서만 날짜 단축키 처리
         if self.role == 'left':
+            blk = self.textCursor().block()
+            if self._is_header(blk) and self.is_folded(blk) and (
+                    (e.text() and e.text().isprintable())
+                    or e.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Backspace,
+                                   Qt.Key_Delete, Qt.Key_Tab)
+                    or e.matches(QKeySequence.Paste) or e.matches(QKeySequence.Cut)):
+                self.set_folded(blk, False)    # 접힌 채로 편집하면 숨은 줄이 섞이므로 먼저 펼침
             if e.key() == Qt.Key_Return and not e.modifiers():
                 if self.win._handle_enter(self): return
             if e.modifiers() == Qt.ControlModifier:
@@ -238,6 +407,15 @@ class EditorWidget(QTextEdit):
         if key or self.role == 'right':
             menu.addSeparator()
             self.win._add_form_actions(menu, key)
+        if self.role == 'left':
+            menu.addSeparator()
+            hdr = self.header_for(self.cursorForPosition(e.pos()).block())
+            if hdr is not None and any(True for _ in self._section_body(hdr)):
+                folded = self.is_folded(hdr)
+                menu.addAction(("▼ 이 날짜 펼치기" if folded else "▶ 이 날짜 접기") + "\tCtrl+Shift+F",
+                               lambda h=hdr: self.toggle_fold(h))
+            menu.addAction("▶ 모든 날짜 접기", lambda: self.fold_all(True))
+            menu.addAction("▼ 모든 날짜 펼치기", lambda: self.fold_all(False))
         menu.exec_(e.globalPos())
 
     def _word_at(self, cursor):
@@ -1488,6 +1666,12 @@ class Editor(QMainWindow):
             ("캘린더 날짜 클릭", "본문의 해당 날짜로 이동"),
             ("<파일명> 클릭", "해당 파일 열기"),
         ]),
+        ("날짜 섹션 접기 (왼쪽 본문)", [
+            ("▼ / ▶ 클릭", "날짜 헤더 왼쪽 화살표: 그 날짜 내용 접기 / 펴기"),
+            ("Ctrl+Shift+F", "커서가 있는 날짜 섹션 접기 / 펴기"),
+            ("본문 우클릭", "이 날짜 접기·펼치기 / 모든 날짜 접기 / 모두 펼치기"),
+            ("자동 펼침", "검색·이동으로 접힌 곳에 가면 자동으로 펼쳐짐 (파일에는 저장 안 됨)"),
+        ]),
         ("메모 패널 (오른쪽)", [
             ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
         ]),
@@ -2109,6 +2293,7 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Alt+Down"),  self).activated.connect(lambda: self._search_step(1))
         QShortcut(QKeySequence("Alt+Up"),    self).activated.connect(lambda: self._search_step(-1))
         QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
+        QShortcut(QKeySequence("Ctrl+Shift+F"),self).activated.connect(self.editor.toggle_fold_at_cursor)
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
