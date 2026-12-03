@@ -313,7 +313,40 @@ class DetailPanel(QWidget):
             "   날짜가 선택되지 않은 상태에서도\n"
             "   자유롭게 메모할 수 있습니다.")
         self.editor.textChanged.connect(self._on_text_changed)
-        lay.addWidget(self.editor)
+        # 메모(위) + 계산표(아래, 필요할 때만 생성)
+        self.v_split = QSplitter(Qt.Vertical)
+        self.v_split.addWidget(self.editor)
+        self.sheet_widget = None
+        lay.addWidget(self.v_split)
+
+    # ── 날짜별 계산표 (메모 아래 엑셀 표) ─────────────────────
+    def _sheet_path(self):
+        return os.path.splitext(self._cur_path)[0] + '.sheet.json' if self._cur_path else None
+
+    def show_sheet(self, option_strategy=None):
+        """계산표를 메모 아래에 표시. 처음 쓸 때만 mini_sheet 모듈을 불러옴."""
+        if self.sheet_widget is None:
+            from mini_sheet import MiniSheetWidget
+            self.sheet_widget = MiniSheetWidget(on_saved=self.win._on_form_saved)
+            self.v_split.addWidget(self.sheet_widget)
+            self.v_split.setStretchFactor(0, 1); self.v_split.setStretchFactor(1, 1)
+        self.sheet_widget.load(self._sheet_path(), self._cur_key or "날짜 없음")
+        self.sheet_widget.show()
+        h = max(self.v_split.height(), 400)
+        self.v_split.setSizes([h * 2 // 5, h * 3 // 5])
+        if option_strategy:
+            self.sheet_widget.insert_option_form(option_strategy)
+        else:
+            self.sheet_widget.table.setFocus()
+
+    def _sync_sheet(self):
+        """날짜가 바뀌면 그 날짜의 계산표로 전환 (없으면 숨김)"""
+        path = self._sheet_path()
+        if path and os.path.exists(path):
+            self.show_sheet()
+        elif self.sheet_widget is not None:
+            self.sheet_widget.load(path, self._cur_key or "날짜 없음")
+            self.sheet_widget.hide()
 
     # ── 외부 호출 ─────────────────────────────────────────────
     def switch_to(self, date_key: str, detail_dir: str):
@@ -332,6 +365,7 @@ class DetailPanel(QWidget):
         self._cur_path = os.path.join(detail_dir, fn) if detail_dir else None
         self._load_file()
         self.lbl_date.setText(f"📝  {date_key}  세부 기록")
+        self._sync_sheet()
         self.lbl_saved.setText("")
 
     def save_current(self, silent=False):
@@ -784,7 +818,7 @@ class Editor(QMainWindow):
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
         self.calendar.clicked.connect(self._cal_clicked)
         self.calendar.setMaximumHeight(190)
-        self.calendar.setToolTip("우클릭: 그 날짜의 계산표 / 옵션 매수 폼  (주황 점 = 저장된 계산 있음)")
+        self.calendar.setToolTip("우클릭: 그 날짜의 계산표 / 옵션 매수 양식  (주황 점 = 저장된 계산 있음)")
         self._cal_view = self.calendar.findChild(QTableView)
         if self._cal_view is not None:
             self._cal_view.viewport().installEventFilter(self)
@@ -1294,6 +1328,7 @@ class Editor(QMainWindow):
 
     def _resize_selection(self, delta):
         """Ctrl+] / Ctrl+[: 선택한 글자만 1pt 키우기/줄이기 (글자별 크기 비율 유지)"""
+        if not isinstance(QApplication.focusWidget(), QTextEdit): return
         ed = self._cur_editor()
         c = ed.textCursor()
         default = ed.document().defaultFont().pointSizeF()
@@ -1355,11 +1390,11 @@ class Editor(QMainWindow):
         ("메모 패널 (오른쪽)", [
             ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
         ]),
-        ("날짜별 계산 폼 (우클릭)", [
+        ("날짜별 계산표 (우클릭)", [
             ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 헤더 / 오른쪽 메모에서 우클릭"),
-            ("📊 일반 계산표", "엑셀처럼 셀에 값과 수식 입력 (자동 저장)"),
-            ("📈 옵션 매수 폼", "콜·풋 매수, 콜·풋 스프레드: 목표 매도 / 예상 손익 자동 계산"),
-            ("주황 점 / 📊", "계산이 저장된 날짜 (캘린더 / 날짜 목록)"),
+            ("📊 계산표", "오른쪽 메모 아래에 엑셀 표 표시, 셀에 값과 수식 입력 (자동 저장)"),
+            ("📈 옵션 매수 양식", "콜·풋 매수, 콜·풋 스프레드 양식을 표에 넣음. 노란 칸 입력 → 목표 매도 / 예상 손익 자동"),
+            ("주황 점 / 📊", "계산표가 저장된 날짜 (캘린더 / 날짜 목록). 날짜를 바꾸면 계산표도 따라 바뀜"),
         ]),
         ("계산표 수식 ('='로 시작)", [
             ("=A1+B1*2", "사칙연산, ^ 거듭제곱, 5% 같은 퍼센트"),
@@ -1739,22 +1774,17 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     #  날짜별 계산 폼 (📊 일반 계산표 / 📈 옵션 매수 폼)
     # ────────────────────────────────────────────────────────────
-    FORM_KINDS = [('sheet', "📊 일반 계산표", '.sheet.json'),
-                  ('option', "📈 옵션 매수 폼", '.option.json')]
-
-    def _form_path(self, key, kind):
+    def _form_path(self, key):
         if not (key and self._detail_dir): return None
-        ext = dict((k, e) for k, _, e in self.FORM_KINDS)[kind]
-        return os.path.join(self._detail_dir, key.replace(' ', '_') + ext)
+        return os.path.join(self._detail_dir, key.replace(' ', '_') + '.sheet.json')
 
     def _form_keys(self):
-        """계산 폼 파일이 있는 날짜 키 집합"""
+        """계산표 파일이 있는 날짜 키 집합"""
         out = set()
         if self._detail_dir and os.path.isdir(self._detail_dir):
             for fn in os.listdir(self._detail_dir):
-                for _, _, ext in self.FORM_KINDS:
-                    if fn.endswith(ext):
-                        out.add(fn[:-len(ext)].replace('_', ' '))
+                if fn.endswith('.sheet.json'):
+                    out.add(fn[:-len('.sheet.json')].replace('_', ' '))
         return out
 
     @staticmethod
@@ -1772,27 +1802,24 @@ class Editor(QMainWindow):
         if not key:
             a = menu.addAction("📊 계산표 (날짜를 먼저 선택하세요)"); a.setEnabled(False)
             return
-        for kind, label, _ in self.FORM_KINDS:
-            p = self._form_path(key, kind)
-            saved = bool(p and os.path.exists(p))
-            menu.addAction(f"{label}{'  ✓ 저장됨' if saved else ''}",
-                           lambda k=key, kd=kind: self._open_form(k, kd))
+        p = self._form_path(key)
+        saved = bool(p and os.path.exists(p))
+        menu.addAction("📊 계산표 열기  ✓ 저장됨" if saved else "📊 계산표 만들기",
+                       lambda k=key: self._open_form(k))
+        sub = menu.addMenu("📈 옵션 매수 양식 넣기")
+        for st in ["콜 매수", "풋 매수", "콜 스프레드", "풋 스프레드"]:
+            sub.addAction(st, lambda k=key, s=st: self._open_form(k, s))
 
-    def _open_form(self, key, kind):
-        """처음 열 때만 모듈 로드 (시작 속도 영향 없음)"""
-        path = self._form_path(key, kind)
-        dlgs = self.__dict__.setdefault('_form_dlgs', {})
-        old = dlgs.get(kind)
-        if old is not None and old.isVisible() and old.path == path and path:
-            old.raise_(); old.activateWindow(); return
-        if old is not None: old.close()
-        if kind == 'sheet':
-            from mini_sheet import MiniSheetDialog as Dlg
-        else:
-            from option_form import OptionFormDialog as Dlg
-        dlg = Dlg(self, path, key, on_saved=self._on_form_saved)
-        dlgs[kind] = dlg
-        dlg.show()
+    def _open_form(self, key, strategy=None):
+        """그 날짜로 오른쪽 패널을 전환하고 메모 아래에 계산표 표시"""
+        p = self.detail_panel
+        if p.current_key() != key:
+            p.switch_to(key, self._detail_dir)
+            self._cur_date_key = key
+            self.lbl_left_date.setText(f"현재: {key}")
+        if not p.isVisible():
+            p.show()
+        p.show_sheet(strategy)
 
     def _on_form_saved(self):
         keys = self._form_keys()

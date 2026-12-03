@@ -1,11 +1,13 @@
 """
-mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 📊 일반 계산표)
+mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아래에 표 표시)
 
 - 외부 라이브러리 없음 (PyQt5 + 표준 라이브러리만)
 - 셀에 숫자/글자 입력, '='로 시작하면 수식
     예) =A1*B2+3   =SUM(A1:A10)   =PMT(5%/12, 36, -10000000)
 - 함수: SUM AVERAGE MIN MAX COUNT ROUND ABS
         PV FV PMT NPER NPV IRR  (엑셀과 같은 부호 규칙)
+- 옵션 매수 양식: 콜 매수 / 풋 매수 / 콜 스프레드 / 풋 스프레드
+  (노란 칸 입력 → 파란 칸 목표 매도·예상 손익 등 자동 계산)
 - 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (입력값/수식만)
 """
 import json, math, os, re
@@ -383,16 +385,87 @@ def fmt_value(v):
 
 
 # ────────────────────────────────────────────────────────────────
-#  Qt 창
+#  옵션 매수 양식 (엑셀처럼 라벨 / 입력칸 / 수식칸)
+# ────────────────────────────────────────────────────────────────
+OPTION_STRATEGIES = ["콜 매수", "풋 매수", "콜 스프레드", "풋 스프레드"]
+
+
+def option_template(strategy, top):
+    """
+    top(0부터) 행부터 옵션 매수 양식을 만든다.
+    반환: (cells, styles) — styles: 'title' | 'input' | 'calc'
+    목표 매도 = 순 프리미엄 × (1+목표 수익률)  (스프레드는 행사가 폭이 상한)
+    예상 손익 = (목표 매도 − 순 프리미엄) × 수량 × 승수 − 수수료
+    """
+    spread = '스프레드' in strategy
+    call = strategy.startswith('콜')
+    rows = [("title", f"📈 옵션 매수 — {strategy}", None, None)]
+    rows += [
+        ("input", "매수 행사가",   "",       "pt"),
+        ("input", "매수 프리미엄", "",       "pt"),
+    ]
+    if spread:
+        rows += [
+            ("input", "매도 행사가",   "",   "pt"),
+            ("input", "매도 프리미엄", "",   "pt"),
+        ]
+    rows += [
+        ("input", "수량",          "1",      "계약"),
+        ("input", "목표 수익률",   "50%",    ""),
+        ("input", "수수료",        "0",      "원 (왕복 합계)"),
+        ("input", "거래승수",      "250000", "원/pt"),
+    ]
+    # 행 번호(엑셀식 1부터) 계산
+    pos = {label: top + i + 1 for i, (_, label, _, _) in enumerate(rows)}
+    B = lambda label: f"B{pos[label]}"
+    net = f"{B('매수 프리미엄')}-{B('매도 프리미엄')}" if spread else B('매수 프리미엄')
+    calc = [("calc", "순 프리미엄", f"={net}", "pt")]
+    pos["순 프리미엄"] = top + len(rows) + 1
+    if spread:
+        width = f"ABS({B('매도 행사가')}-{B('매수 행사가')})"
+        tgt = f"=MIN({B('순 프리미엄')}*(1+{B('목표 수익률')}),{width})"
+    else:
+        tgt = f"={B('순 프리미엄')}*(1+{B('목표 수익률')})"
+    calc.append(("calc", "목표 매도", tgt, "pt"))
+    pos["목표 매도"] = pos["순 프리미엄"] + 1
+    unit = f"{B('수량')}*{B('거래승수')}"
+    calc += [
+        ("calc", "예상 손익",
+         f"=({B('목표 매도')}-{B('순 프리미엄')})*{unit}-{B('수수료')}", "원"),
+        ("calc", "손익분기점",
+         f"={B('매수 행사가')}{'+' if call else '-'}{B('순 프리미엄')}", "pt"),
+        ("calc", "최대 손실", f"=-({B('순 프리미엄')}*{unit}+{B('수수료')})", "원"),
+    ]
+    if spread:
+        calc.append(("calc", "최대 이익",
+                     f"=({width}-{B('순 프리미엄')})*{unit}-{B('수수료')}", "원"))
+    cells, styles = {}, {}
+    for i, (st, label, val, note) in enumerate(rows + calc):
+        r = top + i + 1
+        cells[f"A{r}"] = label
+        styles[f"A{r}"] = 'title' if st == 'title' else 'label'
+        if val:
+            cells[f"B{r}"] = val
+        if st != 'title':
+            styles[f"B{r}"] = st
+        if note:
+            cells[f"C{r}"] = note
+            styles[f"C{r}"] = 'note'
+    return cells, styles
+
+
+# ────────────────────────────────────────────────────────────────
+#  Qt 위젯 (오른쪽 메모 패널 안에 표시)
 # ────────────────────────────────────────────────────────────────
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QKeySequence, QColor
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
+from PyQt5.QtGui import QKeySequence, QColor, QFont
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut,
                              QTableWidget, QTableWidgetItem, QStyledItemDelegate,
-                             QPushButton, QApplication, QAbstractItemView)
+                             QPushButton, QApplication, QAbstractItemView, QMessageBox)
 
-ROWS, COLS = 30, 10
+ROWS, COLS = 40, 8
 RAW = Qt.UserRole
+STYLE_BG = {'input': '#fff8d6', 'calc': '#eef4ff', 'title': '#e8f5e9'}
 
 
 class _RawDelegate(QStyledItemDelegate):
@@ -405,20 +478,38 @@ class _RawDelegate(QStyledItemDelegate):
         model.setData(index, editor.text(), RAW)
 
 
-class MiniSheetDialog(QDialog):
-    def __init__(self, parent, path, title, on_saved=None):
-        super().__init__(parent)
-        self.path, self.on_saved = path, on_saved
-        self.setWindowTitle(f"📊 계산표 — {title}")
-        self.resize(760, 480)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint)
+class MiniSheetWidget(QWidget):
+    """날짜별 계산표. load(path, title)로 날짜 전환, 입력할 때마다 자동 저장."""
+
+    def __init__(self, on_saved=None, on_close=None):
+        super().__init__()
+        self.on_saved, self.on_close = on_saved, on_close
+        self.path = None
+        self.sheet, self.styles = Sheet(), {}
         self._updating = False
-        self.sheet = Sheet(self._load())
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+
+        hdr = QWidget(); hdr.setStyleSheet("background:#1a73e8;"); hdr.setFixedHeight(28)
+        hl = QHBoxLayout(hdr); hl.setContentsMargins(10, 0, 6, 0)
+        self.lbl_title = QLabel("📊 계산표")
+        self.lbl_title.setStyleSheet("color:#fff;font-weight:700;font-size:12px;")
+        self.lbl_saved = QLabel(""); self.lbl_saved.setStyleSheet("color:#cfe0ff;font-size:11px;")
+        bss = ("QPushButton{border:1px solid #fff;border-radius:4px;color:#fff;"
+               "background:transparent;font-size:11px;padding:0 8px;}"
+               "QPushButton:hover{background:rgba(255,255,255,0.15);}")
+        btn_del = QPushButton("🗑 삭제"); btn_del.setFixedHeight(20); btn_del.setStyleSheet(bss)
+        btn_del.clicked.connect(self._delete_all)
+        btn_hide = QPushButton("✕ 닫기"); btn_hide.setFixedHeight(20); btn_hide.setStyleSheet(bss)
+        btn_hide.clicked.connect(self._hide)
+        hl.addWidget(self.lbl_title); hl.addStretch(); hl.addWidget(self.lbl_saved)
+        hl.addSpacing(6); hl.addWidget(btn_del); hl.addWidget(btn_hide)
+        lay.addWidget(hdr)
+
         self.lbl_cell = QLabel()
-        self.lbl_cell.setStyleSheet("font-family:Consolas,monospace;color:#333;padding:2px;")
+        self.lbl_cell.setStyleSheet("font-family:Consolas,monospace;color:#333;padding:2px 6px;"
+                                    "background:#fafafa;border-bottom:1px solid #e0e0e0;")
         self.lbl_cell.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.lbl_cell)
 
@@ -428,41 +519,39 @@ class MiniSheetDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked |
                                    QAbstractItemView.EditKeyPressed |
                                    QAbstractItemView.AnyKeyPressed)
-        for c in range(COLS):
-            self.table.setColumnWidth(c, 90)
+        self.table.setColumnWidth(0, 130)
+        for c in range(1, COLS):
+            self.table.setColumnWidth(c, 110 if c == 2 else 90)
         self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.installEventFilter(self)
+        sc = QShortcut(QKeySequence.Copy, self.table); sc.setContext(Qt.WidgetShortcut)
+        sc.activated.connect(self._copy)
         lay.addWidget(self.table)
 
-        bottom = QHBoxLayout()
-        help_ = QLabel("수식은 '='로 시작 · SUM AVERAGE MIN MAX COUNT ROUND ABS · "
-                       "PV FV PMT NPER NPV IRR")
-        help_.setStyleSheet("color:#777;font-size:11px;")
-        self.lbl_saved = QLabel("")
-        self.lbl_saved.setStyleSheet("color:#0f9d58;font-size:11px;")
-        btn_close = QPushButton("닫기")
-        btn_close.clicked.connect(self.close)
-        bottom.addWidget(help_)
-        bottom.addStretch()
-        bottom.addWidget(self.lbl_saved)
-        bottom.addWidget(btn_close)
-        lay.addLayout(bottom)
-
-        self._fill()
+        for r in range(ROWS):
+            for c in range(COLS):
+                self.table.setItem(r, c, QTableWidgetItem())
         self.table.itemChanged.connect(self._on_changed)
         self.table.currentCellChanged.connect(lambda *_: self._show_current())
-        self._show_current()
-        if not self.path:
-            self.lbl_saved.setText("⚠ 날짜가 선택되지 않아 저장되지 않습니다")
 
-    # ── 데이터 ─────────────────────────────────────────────────
-    def _load(self):
-        if self.path and os.path.exists(self.path):
+    # ── 날짜 전환 / 저장 ───────────────────────────────────────
+    def load(self, path, title):
+        self.path = path
+        self.lbl_title.setText(f"📊 {title} 계산표")
+        cells, styles = {}, {}
+        if path and os.path.exists(path):
             try:
-                with open(self.path, encoding='utf-8') as f:
-                    return json.load(f).get('cells', {})
+                with open(path, encoding='utf-8') as f:
+                    d = json.load(f)
+                cells, styles = d.get('cells', {}), d.get('styles', {})
             except Exception:
                 pass
-        return {}
+        self.sheet, self.styles = Sheet(cells), dict(styles)
+        self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
+        self._fill(); self._show_current()
+
+    def has_data(self):
+        return bool(self.sheet.cells)
 
     def _save(self):
         if not self.path:
@@ -470,35 +559,69 @@ class MiniSheetDialog(QDialog):
         try:
             if self.sheet.cells:
                 os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                styles = {k: v for k, v in self.styles.items() if k in self.sheet.cells
+                          or v == 'input'}
                 with open(self.path, 'w', encoding='utf-8') as f:
-                    json.dump({'cells': self.sheet.cells}, f, ensure_ascii=False, indent=1)
+                    json.dump({'cells': self.sheet.cells, 'styles': styles},
+                              f, ensure_ascii=False, indent=1)
             elif os.path.exists(self.path):
-                os.remove(self.path)          # 비우면 파일도 정리
+                os.remove(self.path)          # 비우면 파일도 정리 → 날짜 표시도 사라짐
             self.lbl_saved.setText("저장됨 ✓")
             if self.on_saved:
                 self.on_saved()
         except Exception as e:
             self.lbl_saved.setText(f"저장 오류: {e}")
 
+    # ── 양식 삽입 ──────────────────────────────────────────────
+    def insert_option_form(self, strategy):
+        """기존 내용 아래(한 줄 띄우고)에 옵션 매수 양식 추가"""
+        used = [split_ref(k)[0] for k in self.sheet.cells]
+        top = (max(used) + 2) if used else 0
+        cells, styles = option_template(strategy, top)
+        for k, v in cells.items():
+            self.sheet.set(k, v)
+        self.styles.update(styles)
+        self._fill()
+        first_input = next(k for k, s in styles.items() if s == 'input')
+        r, c = split_ref(first_input)
+        self.table.setCurrentCell(r, c)
+        self.table.scrollToItem(self.table.item(r, c))
+        self.table.setFocus()
+        self._save()
+
     # ── 화면 ───────────────────────────────────────────────────
     def _fill(self):
         self._updating = True
-        for r in range(ROWS):
+        need = max([split_ref(k)[0] for k in self.sheet.cells] + [ROWS - 1]) + 1
+        if need > self.table.rowCount():
+            old = self.table.rowCount()
+            self.table.setRowCount(need + 10)
+            for r in range(old, need + 10):
+                for c in range(COLS):
+                    self.table.setItem(r, c, QTableWidgetItem())
+        bold = QFont(); bold.setBold(True)
+        for r in range(self.table.rowCount()):
             for c in range(COLS):
                 ref = f"{idx_to_col(c)}{r + 1}"
                 it = self.table.item(r, c)
-                if it is None:
-                    it = QTableWidgetItem()
-                    self.table.setItem(r, c, it)
                 raw = self.sheet.cells.get(ref, '')
                 v = self.sheet.value(ref) if raw else None
+                st = self.styles.get(ref)
                 it.setData(RAW, raw)
-                it.setText(fmt_value(v))
+                pct = raw.endswith('%') and not raw.startswith('=') and isinstance(v, float)
+                it.setText(raw if pct else fmt_value(v))     # 50% 는 그대로 50% 로 표시
                 is_num = isinstance(v, (int, float))
                 it.setTextAlignment((Qt.AlignRight if is_num else Qt.AlignLeft) | Qt.AlignVCenter)
                 err = isinstance(v, str) and v.startswith('#오류')
-                it.setForeground(QColor('#c62828') if err else
-                                 QColor('#1a56db') if raw.startswith('=') else QColor('#000'))
+                color = '#c62828' if err else '#1a56db' if raw.startswith('=') else \
+                        '#888' if st == 'note' else '#000'
+                if st == 'calc' and is_num and ref.startswith('B'):
+                    label = self.sheet.cells.get(f"A{r + 1}", '')
+                    if label in ('예상 손익', '최대 손실', '최대 이익') and v:
+                        color = '#c62828' if v > 0 else '#1565c0'   # 이익 빨강 / 손실 파랑
+                it.setForeground(QColor(color))
+                it.setBackground(QColor(STYLE_BG[st]) if st in STYLE_BG else QColor(0, 0, 0, 0))
+                it.setFont(bold if st in ('title', 'calc') else QFont())
                 it.setToolTip(raw if raw.startswith('=') or err else '')
         self._updating = False
 
@@ -507,36 +630,29 @@ class MiniSheetDialog(QDialog):
             return
         ref = f"{idx_to_col(item.column())}{item.row() + 1}"
         self.sheet.set(ref, item.data(RAW))
-        self._fill()
-        self._show_current()
-        self._save()
+        self._fill(); self._show_current(); self._save()
 
     def _show_current(self):
         r, c = self.table.currentRow(), self.table.currentColumn()
         if r < 0 or c < 0:
-            self.lbl_cell.setText("")
+            self.lbl_cell.setText(" ")
             return
         ref = f"{idx_to_col(c)}{r + 1}"
         self.lbl_cell.setText(f"{ref}:  {self.sheet.cells.get(ref, '')}")
 
-    def keyPressEvent(self, e):
-        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
+    def eventFilter(self, obj, e):
+        if obj is self.table and e.type() == e.KeyPress and \
+                e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
                 self.table.state() != QAbstractItemView.EditingState:
             changed = False
             for it in self.table.selectedItems():
                 ref = f"{idx_to_col(it.column())}{it.row() + 1}"
                 if ref in self.sheet.cells:
-                    self.sheet.set(ref, '')
-                    changed = True
+                    self.sheet.set(ref, ''); changed = True
             if changed:
                 self._fill(); self._show_current(); self._save()
-            return
-        if e.matches(QKeySequence.Copy):
-            self._copy()
-            return
-        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
-            return                                    # Enter로 창이 닫히지 않게
-        super().keyPressEvent(e)
+            return True
+        return super().eventFilter(obj, e)
 
     def _copy(self):
         """선택 영역의 계산값을 탭 구분 텍스트로 복사 (엑셀/메모 붙여넣기용)"""
@@ -544,11 +660,24 @@ class MiniSheetDialog(QDialog):
         if not rng:
             return
         rg = rng[0]
-        lines = []
-        for r in range(rg.topRow(), rg.bottomRow() + 1):
-            lines.append('\t'.join(self.table.item(r, c).text()
-                                   for c in range(rg.leftColumn(), rg.rightColumn() + 1)))
+        lines = ['\t'.join(self.table.item(r, c).text()
+                           for c in range(rg.leftColumn(), rg.rightColumn() + 1))
+                 for r in range(rg.topRow(), rg.bottomRow() + 1)]
         QApplication.clipboard().setText('\n'.join(lines))
+
+    def _delete_all(self):
+        if not self.sheet.cells:
+            self._hide(); return
+        if QMessageBox.question(self, "계산표 삭제", "이 날짜의 계산표를 모두 지울까요?") \
+                != QMessageBox.Yes:
+            return
+        self.sheet, self.styles = Sheet(), {}
+        self._fill(); self._save(); self._hide()
+
+    def _hide(self):
+        self.hide()
+        if self.on_close:
+            self.on_close()
 
 
 def sheet_path_for(memo_path):
