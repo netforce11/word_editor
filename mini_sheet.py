@@ -1,5 +1,5 @@
 """
-mini_sheet.py — 초간단 계산표 (메모 패널 우클릭 → 📊 계산표)
+mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 📊 일반 계산표)
 
 - 외부 라이브러리 없음 (PyQt5 + 표준 라이브러리만)
 - 셀에 숫자/글자 입력, '='로 시작하면 수식
@@ -406,9 +406,9 @@ class _RawDelegate(QStyledItemDelegate):
 
 
 class MiniSheetDialog(QDialog):
-    def __init__(self, parent, path, title):
+    def __init__(self, parent, path, title, on_saved=None):
         super().__init__(parent)
-        self.path = path
+        self.path, self.on_saved = path, on_saved
         self.setWindowTitle(f"📊 계산표 — {title}")
         self.resize(760, 480)
         self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint)
@@ -475,6 +475,8 @@ class MiniSheetDialog(QDialog):
             elif os.path.exists(self.path):
                 os.remove(self.path)          # 비우면 파일도 정리
             self.lbl_saved.setText("저장됨 ✓")
+            if self.on_saved:
+                self.on_saved()
         except Exception as e:
             self.lbl_saved.setText(f"저장 오류: {e}")
 

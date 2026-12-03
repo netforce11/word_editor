@@ -109,6 +109,23 @@ class DateHighlighter(QSyntaxHighlighter):
 # ────────────────────────────────────────────────────────────────
 #  EditorWidget  (왼쪽·오른쪽 공통)
 # ────────────────────────────────────────────────────────────────
+class MarkCalendar(QCalendarWidget):
+    """계산 폼이 저장된 날짜에 주황색 점 표시"""
+    def __init__(self):
+        super().__init__()
+        self.form_dates = set()
+
+    def paintCell(self, painter, rect, qdate):
+        super().paintCell(painter, rect, qdate)
+        if qdate in self.form_dates:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen); painter.setBrush(QColor("#f57c00"))
+            r = 3
+            painter.drawEllipse(QPoint(rect.right()-r-2, rect.top()+r+2), r, r)
+            painter.restore()
+
+
 class EditorWidget(QTextEdit):
     def __init__(self, parent_win, role='left'):
         super().__init__()
@@ -205,9 +222,17 @@ class EditorWidget(QTextEdit):
 
     def contextMenuEvent(self, e):
         menu = self.createStandardContextMenu()
+        key = None
         if self.role == 'right':
+            key = self.win.detail_panel.current_key()
+        else:
+            # 날짜 헤더 줄에서 우클릭 → 그 날짜의 계산 폼
+            line = self.cursorForPosition(e.pos()).block().text()
+            m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
+            if m: key = m.group(1)
+        if key or self.role == 'right':
             menu.addSeparator()
-            menu.addAction("📊 계산표", self.win.detail_panel.open_sheet)
+            self.win._add_form_actions(menu, key)
         menu.exec_(e.globalPos())
 
     def _word_at(self, cursor):
@@ -326,18 +351,6 @@ class DetailPanel(QWidget):
 
     def get_editor(self):
         return self.editor
-
-    def open_sheet(self):
-        """우클릭 → 📊 계산표: 날짜별 간단 계산표 (처음 열 때만 모듈 로드)"""
-        from mini_sheet import MiniSheetDialog, sheet_path_for
-        path = sheet_path_for(self._cur_path)
-        dlg = getattr(self, '_sheet_dlg', None)
-        if dlg is not None and dlg.isVisible() and dlg.path == path:
-            dlg.raise_(); dlg.activateWindow(); return
-        if dlg is not None:
-            dlg.close()
-        self._sheet_dlg = MiniSheetDialog(self.win, path, self._cur_key or "날짜 없음")
-        self._sheet_dlg.show()
 
     def current_key(self):
         return self._cur_key
@@ -766,11 +779,15 @@ class Editor(QMainWindow):
         btn_help.clicked.connect(self._show_help)
         cal_row = QHBoxLayout(); cal_row.addWidget(cal_lbl); cal_row.addStretch(); cal_row.addWidget(btn_help)
         sp_lay.addLayout(cal_row)
-        self.calendar = QCalendarWidget()
+        self.calendar = MarkCalendar()
         self.calendar.setGridVisible(False)
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
         self.calendar.clicked.connect(self._cal_clicked)
         self.calendar.setMaximumHeight(190)
+        self.calendar.setToolTip("우클릭: 그 날짜의 계산표 / 옵션 매수 폼  (주황 점 = 저장된 계산 있음)")
+        self._cal_view = self.calendar.findChild(QTableView)
+        if self._cal_view is not None:
+            self._cal_view.viewport().installEventFilter(self)
         sp_lay.addWidget(self.calendar)
 
         sep1 = QFrame(); sep1.setFrameShape(QFrame.HLine); sep1.setStyleSheet("color:#e0e0e0;")
@@ -802,6 +819,8 @@ class Editor(QMainWindow):
         srw = QWidget(); srw.setLayout(sr); sp_lay.addWidget(srw)
         self.tree = QTreeWidget(); self.tree.setHeaderHidden(True); self.tree.setAlternatingRowColors(True)
         self.tree.itemClicked.connect(self._tree_clicked)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         sp_lay.addWidget(self.tree)
 
         # 사이드바 애니메이션
@@ -1335,7 +1354,12 @@ class Editor(QMainWindow):
         ]),
         ("메모 패널 (오른쪽)", [
             ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
-            ("메모에서 우클릭 → 📊 계산표", "그 날짜의 간단 계산표 열기 (자동 저장)"),
+        ]),
+        ("날짜별 계산 폼 (우클릭)", [
+            ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 헤더 / 오른쪽 메모에서 우클릭"),
+            ("📊 일반 계산표", "엑셀처럼 셀에 값과 수식 입력 (자동 저장)"),
+            ("📈 옵션 매수 폼", "콜·풋 매수, 콜·풋 스프레드: 목표 매도 / 예상 손익 자동 계산"),
+            ("주황 점 / 📊", "계산이 저장된 날짜 (캘린더 / 날짜 목록)"),
         ]),
         ("계산표 수식 ('='로 시작)", [
             ("=A1+B1*2", "사칙연산, ^ 거듭제곱, 5% 같은 퍼센트"),
@@ -1645,6 +1669,7 @@ class Editor(QMainWindow):
             int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
         ), reverse=(self._sort_order=='desc'))
         self.tree.clear()
+        form_keys = self._form_keys()
         for k in keys:
             # 오른쪽에 세부파일이 있으면 아이콘 표시
             has_detail = False
@@ -1652,7 +1677,8 @@ class Editor(QMainWindow):
                 fp = os.path.join(self._detail_dir, date_key_to_filename(k))
                 has_detail = os.path.exists(fp)
             prefix = "📝" if has_detail else "📅"
-            item = QTreeWidgetItem([f"{prefix} {k}"])
+            badge = "  📊" if k in form_keys else ""
+            item = QTreeWidgetItem([f"{prefix} {k}{badge}"])
             item.setData(0, Qt.UserRole, k)
             item.setForeground(0, QColor("#1a73e8"))
             f = item.font(0); f.setBold(True); item.setFont(0, f)
@@ -1703,6 +1729,96 @@ class Editor(QMainWindow):
                 qd = QDate(date.today().year, int(m.group(1)), int(m.group(2)))
                 self.calendar.setDateTextFormat(qd, hfmt)
             except: pass
+        marks = set()
+        for k in self._form_keys():
+            qd = self._key_to_qdate(k)
+            if qd is not None: marks.add(qd)
+        self.calendar.form_dates = marks
+        self.calendar.updateCells()
+
+    # ────────────────────────────────────────────────────────────
+    #  날짜별 계산 폼 (📊 일반 계산표 / 📈 옵션 매수 폼)
+    # ────────────────────────────────────────────────────────────
+    FORM_KINDS = [('sheet', "📊 일반 계산표", '.sheet.json'),
+                  ('option', "📈 옵션 매수 폼", '.option.json')]
+
+    def _form_path(self, key, kind):
+        if not (key and self._detail_dir): return None
+        ext = dict((k, e) for k, _, e in self.FORM_KINDS)[kind]
+        return os.path.join(self._detail_dir, key.replace(' ', '_') + ext)
+
+    def _form_keys(self):
+        """계산 폼 파일이 있는 날짜 키 집합"""
+        out = set()
+        if self._detail_dir and os.path.isdir(self._detail_dir):
+            for fn in os.listdir(self._detail_dir):
+                for _, _, ext in self.FORM_KINDS:
+                    if fn.endswith(ext):
+                        out.add(fn[:-len(ext)].replace('_', ' '))
+        return out
+
+    @staticmethod
+    def _key_to_qdate(key):
+        m = re.match(r'(\d{2})\.(\d{2})', key or '')
+        if not m: return None
+        qd = QDate(date.today().year, int(m.group(1)), int(m.group(2)))
+        return qd if qd.isValid() else None
+
+    @staticmethod
+    def _qdate_to_key(qd):
+        return f"{qd.month():02d}.{qd.day():02d} {DAYS[qd.dayOfWeek() % 7]}요일"
+
+    def _add_form_actions(self, menu, key):
+        if not key:
+            a = menu.addAction("📊 계산표 (날짜를 먼저 선택하세요)"); a.setEnabled(False)
+            return
+        for kind, label, _ in self.FORM_KINDS:
+            p = self._form_path(key, kind)
+            saved = bool(p and os.path.exists(p))
+            menu.addAction(f"{label}{'  ✓ 저장됨' if saved else ''}",
+                           lambda k=key, kd=kind: self._open_form(k, kd))
+
+    def _open_form(self, key, kind):
+        """처음 열 때만 모듈 로드 (시작 속도 영향 없음)"""
+        path = self._form_path(key, kind)
+        dlgs = self.__dict__.setdefault('_form_dlgs', {})
+        old = dlgs.get(kind)
+        if old is not None and old.isVisible() and old.path == path and path:
+            old.raise_(); old.activateWindow(); return
+        if old is not None: old.close()
+        if kind == 'sheet':
+            from mini_sheet import MiniSheetDialog as Dlg
+        else:
+            from option_form import OptionFormDialog as Dlg
+        dlg = Dlg(self, path, key, on_saved=self._on_form_saved)
+        dlgs[kind] = dlg
+        dlg.show()
+
+    def _on_form_saved(self):
+        keys = self._form_keys()
+        if keys != getattr(self, '_last_form_keys', None):
+            self._last_form_keys = keys
+            self._update_tree()
+
+    def _tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        key = item.data(0, Qt.UserRole) if item else None
+        if not key: return
+        menu = QMenu(self); self._add_form_actions(menu, key)
+        menu.exec_(self.tree.viewport().mapToGlobal(pos))
+
+    def eventFilter(self, obj, e):
+        # 캘린더 날짜 우클릭: 먼저 그 날짜를 선택한 뒤 폼 메뉴 표시
+        view = getattr(self, '_cal_view', None)
+        if view is not None and obj is view.viewport() \
+                and e.type() == QEvent.MouseButtonPress and e.button() == Qt.RightButton:
+            for t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+                QApplication.sendEvent(obj, QMouseEvent(t, e.pos(), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            key = self._qdate_to_key(self.calendar.selectedDate())
+            menu = QMenu(self); self._add_form_actions(menu, key)
+            menu.exec_(e.globalPos())
+            return True
+        return super().eventFilter(obj, e)
 
     def _cal_clicked(self, qdate):
         prefix = f'/{str(qdate.month()).zfill(2)}.{str(qdate.day()).zfill(2)}'
