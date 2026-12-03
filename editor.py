@@ -839,7 +839,7 @@ class Editor(QMainWindow):
         tb.addWidget(btn_fix_fmt)
         tb.addSeparator()
 
-        hint = QLabel("  좌=주요내용  우=세부기록(날짜 자동연동) | Alt+1~9:크기 | Ctrl+1~7:하이라이트 | 0+MMDD↵ 날짜헤더 | F1:도움말")
+        hint = QLabel("  좌=주요내용  우=세부기록(날짜 자동연동) | Alt+1/2:줄 크게/작게 | Ctrl+1~7:하이라이트 | 0+MMDD↵ 날짜헤더 | F1:도움말")
         hint.setObjectName("hint"); tb.addWidget(hint)
 
         # ── 왼쪽 사이드바 ────────────────────────────────────────
@@ -1368,13 +1368,29 @@ class Editor(QMainWindow):
         if delta > 0: fmt.setFontWeight(QFont.Bold)
         c.mergeCharFormat(fmt)
 
-    def _resize_selection(self, delta):
-        """Ctrl+] / Ctrl+[: 선택한 글자만 1pt 키우기/줄이기 (글자별 크기 비율 유지)"""
+    def _resize_selection(self, delta, whole_line=False):
+        """
+        Ctrl+] / Ctrl+[ : 선택한 글자만 1pt 키우기/줄이기
+        Alt+1 / Alt+2   : 커서가 있는 줄 전체(여러 줄 선택 시 그 줄들) 1pt 키우기/줄이기
+        글자마다 크기가 달라도 비율을 유지하며 같이 커지고 작아짐
+        """
         if not isinstance(QApplication.focusWidget(), QTextEdit): return
         ed = self._cur_editor()
         c = ed.textCursor()
         default = ed.document().defaultFont().pointSizeF()
         if default <= 0: default = 12.0
+        if whole_line:
+            doc = ed.document()
+            b1, b2 = doc.findBlock(c.selectionStart()), doc.findBlock(c.selectionEnd())
+            c = QTextCursor(doc)
+            c.setPosition(b1.position())
+            c.setPosition(b2.position() + b2.length() - 1, QTextCursor.KeepAnchor)
+            if not c.hasSelection():
+                # 빈 줄: 앞으로 입력할 글자 크기만 변경
+                cur = ed.currentCharFormat().fontPointSize() or default
+                fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
+                ed.mergeCurrentCharFormat(fmt)
+                return
         if not c.hasSelection():
             # 선택이 없으면 앞으로 입력할 글자 크기만 변경
             cur = ed.currentCharFormat().fontPointSize() or default
@@ -1405,7 +1421,8 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     HELP_ITEMS = [
         ("글자 크기", [
-            ("Alt+1 ~ Alt+9", "커서가 있는 줄 전체 크기 (Alt+1이 가장 큼, 기준값은 툴바에서 설정)"),
+            ("Alt+1 / Alt+2", "커서가 있는 줄 전체 1pt 키우기 / 줄이기 (누를 때마다)"),
+            ("Alt+3 ~ Alt+9", "줄 전체를 단계 크기로 지정 (툴바 기준값에서 숫자마다 1pt씩 작게)"),
             ("Ctrl+Alt+1", "줄 전체 2pt 키우기 + 굵게"),
             ("Ctrl+Alt+2", "줄 전체 2pt 줄이기"),
             ("Ctrl+]", "선택한 글자만 1pt 키우기"),
@@ -2041,7 +2058,11 @@ class Editor(QMainWindow):
         for i in range(1,8):
             QShortcut(QKeySequence(f"Ctrl+{i}"),self).activated.connect(
                 lambda idx=i-1: self._apply_highlight(idx))
-        for i in range(1,10):
+        # Alt+1 / Alt+2: 줄 전체 크게 / 작게 (누를 때마다 1pt)
+        QShortcut(QKeySequence("Alt+1"),self).activated.connect(lambda: self._resize_selection(1, True))
+        QShortcut(QKeySequence("Alt+2"),self).activated.connect(lambda: self._resize_selection(-1, True))
+        # Alt+3 ~ Alt+9: 기존처럼 줄 크기를 단계값으로 지정 (기준값 - (n-1))
+        for i in range(3,10):
             QShortcut(QKeySequence(f"Alt+{i}"),self).activated.connect(
                 lambda n=i: self._apply_line_size(n))
         QShortcut(QKeySequence("Ctrl+Alt+1"),self).activated.connect(lambda: self._emphasize(2))
