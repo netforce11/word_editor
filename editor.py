@@ -731,12 +731,22 @@ class Editor(QMainWindow):
 
     def _restore_last_file(self):
         """프로그램 시작 시 마지막으로 작업하던 파일 자동 열기"""
+        if self.current_file: return
+        path = None
         try:
             with open(LAST_FILE, encoding='utf-8') as f:
                 path = json.load(f).get('path')
         except Exception:
-            return
-        if not path or not os.path.exists(path) or self.current_file: return
+            pass
+        if not path or not os.path.exists(path):
+            # 기록이 없으면(첫 실행 등) 가장 최근에 수정된 _main.html 파일
+            try:
+                mains = [os.path.join(SAVE_DIR, f) for f in os.listdir(SAVE_DIR)
+                         if f.endswith('_main.html') and not f.startswith('_')]
+                path = max(mains, key=os.path.getmtime) if mains else None
+            except Exception:
+                path = None
+        if not path: return
         with open(path, 'r', encoding='utf-8') as f:
             self.editor.setHtml(f.read())
         self.current_file = path
@@ -744,6 +754,7 @@ class Editor(QMainWindow):
         self._cur_date_key = None
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self._update_tree()
+        self._remember_file()
         self.statusBar().showMessage(f"마지막 작업 파일 열림: {os.path.basename(path)}", 3000)
 
     # ────────────────────────────────────────────────────────────
@@ -2067,6 +2078,7 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     def closeEvent(self, e):
         self.detail_panel.save_current(silent=True)
+        self._remember_file()
         super().closeEvent(e)
 
 
