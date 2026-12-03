@@ -388,59 +388,155 @@ def fmt_value(v):
 #  옵션 매수 양식 (엑셀처럼 라벨 / 입력칸 / 수식칸)
 # ────────────────────────────────────────────────────────────────
 OPTION_STRATEGIES = ["콜 매수", "풋 매수", "콜 스프레드", "풋 스프레드"]
+BROKERS = ["IBKR Tiered", "IBKR Fixed", "Tradier Pro"]
+
+# 수수료 표 (IBKR Pro vs Tradier 비교 문서 기준, 계약당 USD)
+#   IBKR Tiered : 프리미엄 <$0.05 → $0.25 / <$0.10 → $0.50 / 그 이상 → $0.65, 주문당 최소 $1.00
+#   IBKR Fixed  : $0.65, 주문당 최소 $1.00
+#   Tradier Pro : ETF 옵션 $0, 지수(SPX·XSP) $0.35, 주문당 최소 없음
+#   거래소·청산 비용(근사): IBKR $0.05, Tradier $0.10, 지수 추가 SPX $0.60 / XSP $0.04
+PASS_BASE = {'tiered': 0.05, 'fixed': 0.05, 'tradier': 0.10}
+INDEX_EXTRA = {'SPX': 0.60, 'XSP': 0.04}
+
+
+def _broker_kind(b):
+    b = str(b or '').lower()
+    if 'tradier' in b or '트레이디어' in b:
+        return 'tradier'
+    if 'fix' in b or '고정' in b:
+        return 'fixed'
+    return 'tiered'
+
+
+def _product_kind(p):
+    p = str(p or '').upper()
+    for k in INDEX_EXTRA:
+        if k in p:
+            return k
+    return 'ETF'
+
+
+def option_fee(broker, product, premium, qty):
+    """한 다리(leg), 한 번 체결(진입 또는 청산)의 수수료 합계 (USD)"""
+    if qty <= 0:
+        return 0.0
+    bk, pk = _broker_kind(broker), _product_kind(product)
+    if bk == 'tiered':
+        rate = 0.25 if premium < 0.05 else 0.50 if premium < 0.10 else 0.65
+        comm = max(rate * qty, 1.00)
+    elif bk == 'fixed':
+        comm = max(0.65 * qty, 1.00)
+    else:
+        comm = (0.35 if pk != 'ETF' else 0.0) * qty
+    passthru = (PASS_BASE[bk] + INDEX_EXTRA.get(pk, 0.0)) * qty
+    return comm + passthru
+
+
+def _optfee_args(a):
+    if len(a) != 4:
+        raise FormulaError("OPTFEE(브로커, 상품, 프리미엄, 수량)")
+    vals = []
+    for x in a:
+        if isinstance(x, list):
+            x = x[0] if x else None
+        vals.append(x)
+    b, p, prem, q = vals
+    prem, q = _Parser.num(prem), _Parser.num(q)
+    return b, p, prem, q
+
+
+FUNCS['OPTFEE'] = lambda a: option_fee(*_optfee_args(a))
+
+
+FEE_NOTES_KO = [
+    "[수수료 적용 방식]",
+    "· IBKR Tiered: 계약당 프리미엄 $0.05 미만 $0.25 / $0.05~0.10 $0.50 / $0.10 이상 $0.65, 주문당 최소 $1.00",
+    "· IBKR Fixed: 계약당 $0.65, 주문당 최소 $1.00",
+    "· Tradier Pro: ETF 옵션(SPY·QQQ) $0, 지수 옵션(SPX·XSP) 계약당 $0.35, 월 구독료 $10 별도",
+    "· 거래소·청산 비용(계약당, 근사): IBKR 약 $0.05, Tradier 약 $0.10, SPX +$0.60, XSP +$0.04",
+    "· 스프레드는 매수·매도 다리에 각각 부과, 진입과 청산 때 모두 부과 (만기 소멸이면 청산 수수료 없음)",
+    "[주의사항]",
+    "· IBKR 1~3계약 주문은 최소 $1.00이 붙음 → 4계약 이상을 한 번에 지정가로 주문",
+    "· IBKR은 SMART 라우팅 유지 (거래소 직접 지정 시 계약당 $1.00)",
+    "· 초저가 진입 주의: $0.01 옵션은 수수료 비중 약 23%, 스프레드는 최소 $0.08~0.10 이상 권장",
+    "· SPY(미국식 실물 결제): 매도 다리 시간가치가 $0.05~0.10 이하이거나 배당락 임박 시 조기 배정 위험 (Tradier 배정 수수료 $9/건)",
+    "· XSP(유럽식 현금 결제): 조기 배정 위험 없음, 대신 지수 옵션 수수료 추가",
+    "· 수수료는 문서 기준 근사치이며 실제 체결 내역으로 확인",
+]
+FEE_NOTES_EN = [
+    "[How fees are applied]",
+    "· IBKR Tiered: per contract $0.25 if premium < $0.05 / $0.50 for $0.05–0.10 / $0.65 for $0.10+, $1.00 min per order",
+    "· IBKR Fixed: $0.65 per contract, $1.00 min per order",
+    "· Tradier Pro: ETF options (SPY·QQQ) $0, index options (SPX·XSP) $0.35 per contract, $10/month subscription",
+    "· Exchange/clearing pass-through (per contract, approx.): IBKR ~$0.05, Tradier ~$0.10, SPX +$0.60, XSP +$0.04",
+    "· Spreads pay on both legs, at entry and at exit (no exit fee if it expires worthless)",
+    "[Cautions]",
+    "· IBKR orders of 1–3 contracts hit the $1.00 minimum → send 4+ contracts in one limit order",
+    "· Keep IBKR SMART routing (direct routing costs $1.00 per contract)",
+    "· Very cheap entries: a $0.01 option loses ~23% to fees; keep spreads at $0.08–0.10 or more",
+    "· SPY (American, physical): early assignment risk on the short leg when extrinsic < $0.05–0.10 or near ex-dividend (Tradier $9 per assignment)",
+    "· XSP (European, cash-settled): no early assignment, but index option fees apply",
+    "· Fees are approximations from the reference document; check actual fills",
+]
 
 
 def option_template(strategy, top):
     """
-    top(0부터) 행부터 옵션 매수 양식을 만든다.
-    반환: (cells, styles) — styles: 'title' | 'input' | 'calc'
+    top(0부터) 행부터 옵션 매수 양식을 만든다 (미국 옵션, USD).
+    반환: (cells, styles) — styles: 'title' | 'label' | 'input' | 'calc' | 'pct' | 'note' | 'memo'
     목표 매도 = 순 프리미엄 × (1+목표 수익률)  (스프레드는 행사가 폭이 상한)
-    예상 손익 = (목표 매도 − 순 프리미엄) × 수량 × 승수 − 수수료
+    예상 손익 = (목표 매도 − 순 프리미엄) × 수량 × 승수 − 총 수수료(진입+청산)
     """
     spread = '스프레드' in strategy
     call = strategy.startswith('콜')
-    rows = [("title", f"📈 옵션 매수 — {strategy}", None, None)]
-    rows += [
-        ("input", "매수 행사가",   "",       "pt"),
-        ("input", "매수 프리미엄", "",       "pt"),
-    ]
+    rows = [("title", f"📈 옵션 매수 — {strategy}", None, None),
+            ("input", "브로커", "IBKR Tiered", "IBKR Tiered / IBKR Fixed / Tradier Pro"),
+            ("input", "상품",   "SPY",         "SPY·QQQ (ETF) / SPX / XSP"),
+            ("input", "매수 행사가",   "", "pt"),
+            ("input", "매수 프리미엄", "", "$ (1주당)")]
     if spread:
-        rows += [
-            ("input", "매도 행사가",   "",   "pt"),
-            ("input", "매도 프리미엄", "",   "pt"),
-        ]
-    rows += [
-        ("input", "수량",          "1",      "계약"),
-        ("input", "목표 수익률",   "50%",    ""),
-        ("input", "수수료",        "0",      "원 (왕복 합계)"),
-        ("input", "거래승수",      "250000", "원/pt"),
-    ]
-    # 행 번호(엑셀식 1부터) 계산
-    pos = {label: top + i + 1 for i, (_, label, _, _) in enumerate(rows)}
-    B = lambda label: f"B{pos[label]}"
+        rows += [("input", "매도 행사가",   "", "pt"),
+                 ("input", "매도 프리미엄", "", "$ (1주당)")]
+    rows += [("input", "수량",        "4",   "계약"),
+             ("input", "목표 수익률", "50%", ""),
+             ("input", "거래승수",    "100", "주/계약")]
+    labels = [r[1] for r in rows]
+    B = lambda label: f"B{top + labels.index(label) + 1}"
+
+    calc = []
+    def add(st, label, val, note):
+        calc.append((st, label, val, note)); labels.append(label)
+
     net = f"{B('매수 프리미엄')}-{B('매도 프리미엄')}" if spread else B('매수 프리미엄')
-    calc = [("calc", "순 프리미엄", f"={net}", "pt")]
-    pos["순 프리미엄"] = top + len(rows) + 1
+    add("calc", "순 프리미엄", f"={net}", "$ (1주당)")
     if spread:
         width = f"ABS({B('매도 행사가')}-{B('매수 행사가')})"
-        tgt = f"=MIN({B('순 프리미엄')}*(1+{B('목표 수익률')}),{width})"
+        add("calc", "목표 매도", f"=MIN({B('순 프리미엄')}*(1+{B('목표 수익률')}),{width})", "$ (1주당)")
     else:
-        tgt = f"={B('순 프리미엄')}*(1+{B('목표 수익률')})"
-    calc.append(("calc", "목표 매도", tgt, "pt"))
-    pos["목표 매도"] = pos["순 프리미엄"] + 1
-    unit = f"{B('수량')}*{B('거래승수')}"
-    calc += [
-        ("calc", "예상 손익",
-         f"=({B('목표 매도')}-{B('순 프리미엄')})*{unit}-{B('수수료')}", "원"),
-        ("calc", "손익분기점",
-         f"={B('매수 행사가')}{'+' if call else '-'}{B('순 프리미엄')}", "pt"),
-        ("calc", "최대 손실", f"=-({B('순 프리미엄')}*{unit}+{B('수수료')})", "원"),
-    ]
+        add("calc", "목표 매도", f"={B('순 프리미엄')}*(1+{B('목표 수익률')})", "$ (1주당)")
+    fee = lambda prem: f"OPTFEE({B('브로커')},{B('상품')},{prem},{B('수량')})"
     if spread:
-        calc.append(("calc", "최대 이익",
-                     f"=({width}-{B('순 프리미엄')})*{unit}-{B('수수료')}", "원"))
+        entry = f"={fee(B('매수 프리미엄'))}+{fee(B('매도 프리미엄'))}"
+        exit_ = entry                       # 청산도 두 다리 (같은 요율로 근사)
+        add("calc", "진입 수수료", entry, "$ (두 다리)")
+        add("calc", "청산 수수료", exit_, "$ (두 다리)")
+    else:
+        add("calc", "진입 수수료", f"={fee(B('매수 프리미엄'))}", "$")
+        add("calc", "청산 수수료", f"={fee(B('목표 매도'))}", "$")
+    add("calc", "총 수수료", f"={B('진입 수수료')}+{B('청산 수수료')}", "$ (왕복)")
+    unit = f"{B('수량')}*{B('거래승수')}"
+    add("calc", "투입 금액", f"={B('순 프리미엄')}*{unit}", "$")
+    add("pct",  "수수료 비중", f"={B('진입 수수료')}/({B('투입 금액')}+{B('진입 수수료')})", "진입 기준")
+    add("calc", "예상 손익", f"=({B('목표 매도')}-{B('순 프리미엄')})*{unit}-{B('총 수수료')}", "$")
+    add("calc", "손익분기점",
+        f"={B('매수 행사가')}{'+' if call else '-'}({B('순 프리미엄')}+{B('총 수수료')}/({unit}))", "pt")
+    add("calc", "최대 손실", f"=-({B('투입 금액')}+{B('진입 수수료')})", "$ (만기 소멸)")
+    if spread:
+        add("calc", "최대 이익", f"=({width}-{B('순 프리미엄')})*{unit}-{B('총 수수료')}", "$")
+
     cells, styles = {}, {}
-    for i, (st, label, val, note) in enumerate(rows + calc):
+    all_rows = rows + calc
+    for i, (st, label, val, note) in enumerate(all_rows):
         r = top + i + 1
         cells[f"A{r}"] = label
         styles[f"A{r}"] = 'title' if st == 'title' else 'label'
@@ -451,7 +547,46 @@ def option_template(strategy, top):
         if note:
             cells[f"C{r}"] = note
             styles[f"C{r}"] = 'note'
+    r = top + len(all_rows) + 1             # 한 줄 띄우고 설명/주의사항
+    for line in FEE_NOTES_KO:
+        r += 1
+        cells[f"A{r}"] = line
+        styles[f"A{r}"] = 'memo'
     return cells, styles
+
+
+# 한글 ↔ 영어 라벨 (🌐 버튼)
+KO_EN = {
+    "브로커": "Broker", "상품": "Underlying",
+    "매수 행사가": "Buy Strike", "매수 프리미엄": "Buy Premium",
+    "매도 행사가": "Sell Strike", "매도 프리미엄": "Sell Premium",
+    "수량": "Quantity", "목표 수익률": "Target Return", "거래승수": "Multiplier",
+    "순 프리미엄": "Net Premium", "목표 매도": "Target Exit",
+    "진입 수수료": "Entry Fees", "청산 수수료": "Exit Fees", "총 수수료": "Total Fees",
+    "투입 금액": "Cost", "수수료 비중": "Fee Ratio",
+    "예상 손익": "Est. P&L", "손익분기점": "Break-even",
+    "최대 손실": "Max Loss", "최대 이익": "Max Profit",
+    "계약": "contracts", "주/계약": "shares/contract", "$ (1주당)": "$ per share",
+    "$ (두 다리)": "$ (both legs)", "$ (왕복)": "$ (round trip)", "$ (만기 소멸)": "$ (expires worthless)",
+    "진입 기준": "of entry", "SPY·QQQ (ETF) / SPX / XSP": "SPY·QQQ (ETF) / SPX / XSP",
+    "콜 매수": "Long Call", "풋 매수": "Long Put",
+    "콜 스프레드": "Call Debit Spread", "풋 스프레드": "Put Debit Spread",
+    "옵션 매수": "Option Buy",
+}
+KO_EN.update(zip(FEE_NOTES_KO, FEE_NOTES_EN))
+EN_KO = {v: k for k, v in KO_EN.items()}
+PNL_LABELS = {"예상 손익", "최대 손실", "최대 이익", "Est. P&L", "Max Loss", "Max Profit"}
+
+
+def translate_label(text, to_en):
+    """라벨/제목 한 칸을 한글↔영어로. 모르는 글자는 그대로."""
+    table = KO_EN if to_en else EN_KO
+    if text in table:
+        return table[text]
+    m = re.fullmatch(r'(📈 )(.+?) — (.+)', text)        # 제목: 📈 옵션 매수 — 콜 매수
+    if m:
+        return f"{m.group(1)}{table.get(m.group(2), m.group(2))} — {table.get(m.group(3), m.group(3))}"
+    return text
 
 
 # ────────────────────────────────────────────────────────────────
@@ -465,7 +600,20 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcu
 
 ROWS, COLS = 40, 8
 RAW = Qt.UserRole
-STYLE_BG = {'input': '#fff8d6', 'calc': '#eef4ff', 'title': '#e8f5e9'}
+STYLE_BG = {'input': '#fff8d6', 'calc': '#eef4ff', 'pct': '#eef4ff', 'title': '#e8f5e9', 'memo': '#fafafa'}
+
+
+def _wrap(text, width=30):
+    """설명 줄 줄바꿈 (한글은 2칸으로 계산)"""
+    lines, cur, w = [], '', 0
+    for word in text.split(' '):
+        ww = sum(2 if ord(ch) > 0x1100 else 1 for ch in word) + 1
+        if cur and w + ww > width * 2:
+            lines.append(cur); cur, w = '   ' + word, 3 + ww
+        else:
+            cur, w = (cur + ' ' + word if cur else word), w + ww
+    lines.append(cur)
+    return '\n'.join(lines)
 
 
 class _RawDelegate(QStyledItemDelegate):
@@ -476,6 +624,28 @@ class _RawDelegate(QStyledItemDelegate):
 
     def setModelData(self, editor, model, index):
         model.setData(index, editor.text(), RAW)
+
+    def eventFilter(self, editor, e):
+        # 편집 중 Enter → 저장하고 아래 칸으로 (엑셀처럼)
+        if e.type() == e.KeyPress and e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.commitData.emit(editor)
+            self.closeEditor.emit(editor, QStyledItemDelegate.NoHint)
+            self.parent().move_down()
+            return True
+        return super().eventFilter(editor, e)
+
+
+class _SheetTable(QTableWidget):
+    def move_down(self):
+        r, c = self.currentRow(), self.currentColumn()
+        if 0 <= r < self.rowCount() - 1:
+            self.setCurrentCell(r + 1, c)
+
+    def keyPressEvent(self, e):
+        # 편집 중이 아닐 때 Enter → 아래 칸으로
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.state() != self.EditingState:
+            self.move_down(); return
+        super().keyPressEvent(e)
 
 
 class MiniSheetWidget(QWidget):
@@ -499,12 +669,16 @@ class MiniSheetWidget(QWidget):
         bss = ("QPushButton{border:1px solid #fff;border-radius:4px;color:#fff;"
                "background:transparent;font-size:11px;padding:0 8px;}"
                "QPushButton:hover{background:rgba(255,255,255,0.15);}")
+        self.lang = 'ko'
+        self.btn_lang = QPushButton("🌐 English"); self.btn_lang.setFixedHeight(20)
+        self.btn_lang.setStyleSheet(bss); self.btn_lang.setToolTip("양식 라벨 한글 ↔ 영어")
+        self.btn_lang.clicked.connect(self.toggle_lang)
         btn_del = QPushButton("🗑 삭제"); btn_del.setFixedHeight(20); btn_del.setStyleSheet(bss)
         btn_del.clicked.connect(self._delete_all)
         btn_hide = QPushButton("✕ 닫기"); btn_hide.setFixedHeight(20); btn_hide.setStyleSheet(bss)
         btn_hide.clicked.connect(self._hide)
         hl.addWidget(self.lbl_title); hl.addStretch(); hl.addWidget(self.lbl_saved)
-        hl.addSpacing(6); hl.addWidget(btn_del); hl.addWidget(btn_hide)
+        hl.addSpacing(6); hl.addWidget(self.btn_lang); hl.addWidget(btn_del); hl.addWidget(btn_hide)
         lay.addWidget(hdr)
 
         self.lbl_cell = QLabel()
@@ -513,7 +687,7 @@ class MiniSheetWidget(QWidget):
         self.lbl_cell.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.lbl_cell)
 
-        self.table = QTableWidget(ROWS, COLS)
+        self.table = _SheetTable(ROWS, COLS)
         self.table.setHorizontalHeaderLabels([idx_to_col(c) for c in range(COLS)])
         self.table.setItemDelegate(_RawDelegate(self.table))
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked |
@@ -521,8 +695,9 @@ class MiniSheetWidget(QWidget):
                                    QAbstractItemView.AnyKeyPressed)
         self.table.setColumnWidth(0, 130)
         for c in range(1, COLS):
-            self.table.setColumnWidth(c, 110 if c == 2 else 90)
+            self.table.setColumnWidth(c, {1: 110, 2: 230}.get(c, 90))
         self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.setWordWrap(True); self.table.setTextElideMode(Qt.ElideNone)
         self.table.installEventFilter(self)
         sc = QShortcut(QKeySequence.Copy, self.table); sc.setContext(Qt.WidgetShortcut)
         sc.activated.connect(self._copy)
@@ -538,15 +713,16 @@ class MiniSheetWidget(QWidget):
     def load(self, path, title):
         self.path = path
         self.lbl_title.setText(f"📊 {title} 계산표")
-        cells, styles = {}, {}
+        d = {}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding='utf-8') as f:
                     d = json.load(f)
-                cells, styles = d.get('cells', {}), d.get('styles', {})
             except Exception:
-                pass
-        self.sheet, self.styles = Sheet(cells), dict(styles)
+                d = {}
+        self.sheet, self.styles = Sheet(d.get('cells', {})), dict(d.get('styles', {}))
+        self.lang = d.get('lang', 'ko')
+        self.btn_lang.setText("🌐 한글" if self.lang == 'en' else "🌐 English")
         self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
         self._fill(); self._show_current()
 
@@ -562,7 +738,7 @@ class MiniSheetWidget(QWidget):
                 styles = {k: v for k, v in self.styles.items() if k in self.sheet.cells
                           or v == 'input'}
                 with open(self.path, 'w', encoding='utf-8') as f:
-                    json.dump({'cells': self.sheet.cells, 'styles': styles},
+                    json.dump({'cells': self.sheet.cells, 'styles': styles, 'lang': self.lang},
                               f, ensure_ascii=False, indent=1)
             elif os.path.exists(self.path):
                 os.remove(self.path)          # 비우면 파일도 정리 → 날짜 표시도 사라짐
@@ -578,6 +754,9 @@ class MiniSheetWidget(QWidget):
         used = [split_ref(k)[0] for k in self.sheet.cells]
         top = (max(used) + 2) if used else 0
         cells, styles = option_template(strategy, top)
+        if self.lang == 'en':
+            cells = {k: (translate_label(v, True) if styles.get(k) in ('title', 'label', 'note', 'memo') else v)
+                     for k, v in cells.items()}
         for k, v in cells.items():
             self.sheet.set(k, v)
         self.styles.update(styles)
@@ -588,6 +767,19 @@ class MiniSheetWidget(QWidget):
         self.table.scrollToItem(self.table.item(r, c))
         self.table.setFocus()
         self._save()
+
+    def toggle_lang(self):
+        """양식 라벨(제목/항목/단위)을 한글 ↔ 영어로 전환. 수식과 값은 그대로."""
+        to_en = self.lang != 'en'
+        for ref, st in self.styles.items():
+            raw = self.sheet.cells.get(ref)
+            if raw and st in ('title', 'label', 'note', 'memo') and not raw.startswith('='):
+                self.sheet.set(ref, translate_label(raw, to_en))
+        self.lang = 'en' if to_en else 'ko'
+        self.btn_lang.setText("🌐 한글" if to_en else "🌐 English")
+        self._fill(); self._show_current()
+        if self.sheet.cells:
+            self._save()
 
     # ── 화면 ───────────────────────────────────────────────────
     def _fill(self):
@@ -600,6 +792,17 @@ class MiniSheetWidget(QWidget):
                 for c in range(COLS):
                     self.table.setItem(r, c, QTableWidgetItem())
         bold = QFont(); bold.setBold(True)
+        self.table.clearSpans()
+        for ref, st in self.styles.items():          # 설명 줄은 표 전체 너비로
+            if st == 'memo' and ref in self.sheet.cells:
+                r, c = split_ref(ref)
+                if c == 0:
+                    self.table.setSpan(r, 0, 1, 4)        # A~D 에 걸쳐 표시
+                    n = len(_wrap(self.sheet.cells[ref]).split('\n'))
+                    self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * n + 8)
+            elif st == 'title' and ref in self.sheet.cells:
+                r, c = split_ref(ref)
+                if c == 0: self.table.setSpan(r, 0, 1, 3)
         for r in range(self.table.rowCount()):
             for c in range(COLS):
                 ref = f"{idx_to_col(c)}{r + 1}"
@@ -609,20 +812,27 @@ class MiniSheetWidget(QWidget):
                 st = self.styles.get(ref)
                 it.setData(RAW, raw)
                 pct = raw.endswith('%') and not raw.startswith('=') and isinstance(v, float)
-                it.setText(raw if pct else fmt_value(v))     # 50% 는 그대로 50% 로 표시
+                if st == 'memo':
+                    it.setText(_wrap(raw))                    # 긴 설명은 여러 줄로
+                elif st == 'pct' and isinstance(v, float):
+                    it.setText(f"{v * 100:.1f}%")
+                else:
+                    it.setText(raw if pct else fmt_value(v))     # 50% 는 그대로 50% 로 표시
                 is_num = isinstance(v, (int, float))
-                it.setTextAlignment((Qt.AlignRight if is_num else Qt.AlignLeft) | Qt.AlignVCenter)
+                it.setTextAlignment((Qt.AlignRight if is_num else Qt.AlignLeft) |
+                                    (Qt.AlignTop if st == 'memo' else Qt.AlignVCenter))
                 err = isinstance(v, str) and v.startswith('#오류')
                 color = '#c62828' if err else '#1a56db' if raw.startswith('=') else \
-                        '#888' if st == 'note' else '#000'
+                        '#888' if st == 'note' else '#444' if st == 'memo' else '#000'
                 if st == 'calc' and is_num and ref.startswith('B'):
                     label = self.sheet.cells.get(f"A{r + 1}", '')
-                    if label in ('예상 손익', '최대 손실', '최대 이익') and v:
+                    if label in PNL_LABELS and v:
                         color = '#c62828' if v > 0 else '#1565c0'   # 이익 빨강 / 손실 파랑
                 it.setForeground(QColor(color))
                 it.setBackground(QColor(STYLE_BG[st]) if st in STYLE_BG else QColor(0, 0, 0, 0))
-                it.setFont(bold if st in ('title', 'calc') else QFont())
-                it.setToolTip(raw if raw.startswith('=') or err else '')
+                it.setFont(bold if st in ('title', 'calc', 'pct') or
+                           (st == 'memo' and raw.startswith('[')) else QFont())
+                it.setToolTip(raw if raw.startswith('=') or err or st == 'memo' else '')
         self._updating = False
 
     def _on_changed(self, item):

@@ -1395,6 +1395,9 @@ class Editor(QMainWindow):
             ("📊 계산표", "오른쪽 메모 아래에 엑셀 표 표시, 셀에 값과 수식 입력 (자동 저장)"),
             ("📈 옵션 매수 양식", "콜·풋 매수, 콜·풋 스프레드 양식을 표에 넣음. 노란 칸 입력 → 목표 매도 / 예상 손익 자동"),
             ("주황 점 / 📊", "계산표가 저장된 날짜 (캘린더 / 날짜 목록). 날짜를 바꾸면 계산표도 따라 바뀜"),
+            ("✕ 계산표 닫기", "열려 있는 날짜에서 다시 우클릭하면 닫기 메뉴 (표 위 ✕ 닫기 버튼도 가능)"),
+            ("🌐 English / 한글", "계산표 위 버튼: 양식 라벨을 영어 ↔ 한글로 전환"),
+            ("📉 차트 추가", "가격 차트 / 그릭스 메뉴 (준비 중)"),
         ]),
         ("계산표 수식 ('='로 시작)", [
             ("=A1+B1*2", "사칙연산, ^ 거듭제곱, 5% 같은 퍼센트"),
@@ -1402,6 +1405,8 @@ class Editor(QMainWindow):
             ("=PMT(5%/12,36,-10000000)", "월 상환액 (PV · FV · PMT · NPER, 나가는 돈은 음수)"),
             ("=NPV(10%,B2:B6)", "순현재가치"),
             ("=IRR(B1:B6)", "내부수익률 (첫 값은 보통 음수 투자금)"),
+            ("=OPTFEE(B2,B3,B5,B8)", "옵션 수수료 (브로커, 상품, 프리미엄, 수량): IBKR Tiered·Fixed / Tradier Pro"),
+            ("Enter", "입력 후 아래 칸으로 이동 (엑셀처럼)"),
             ("Delete / Ctrl+C", "선택 셀 지우기 / 값 복사"),
         ]),
         ("파일", [
@@ -1809,6 +1814,14 @@ class Editor(QMainWindow):
         sub = menu.addMenu("📈 옵션 매수 양식 넣기")
         for st in ["콜 매수", "풋 매수", "콜 스프레드", "풋 스프레드"]:
             sub.addAction(st, lambda k=key, s=st: self._open_form(k, s))
+        sw = self.detail_panel.sheet_widget
+        if sw is not None and sw.isVisible() and self.detail_panel.current_key() == key:
+            menu.addAction("✕ 계산표 닫기", sw._hide)
+        # 차트 / 그릭스: 메뉴만 먼저 (기능은 추후)
+        chart = menu.addMenu("📉 차트 추가")
+        for name in ["가격 차트", "그릭스 (Delta · Gamma · Theta · Vega)"]:
+            chart.addAction(f"{name}  (준비 중)",
+                            lambda n=name: self.statusBar().showMessage(f"{n}: 준비 중인 기능입니다", 3000))
 
     def _open_form(self, key, strategy=None):
         """그 날짜로 오른쪽 패널을 전환하고 메모 아래에 계산표 표시"""
