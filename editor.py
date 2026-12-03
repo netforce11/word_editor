@@ -2060,6 +2060,23 @@ class Editor(QMainWindow):
         cursor.setPosition(pos)
         cursor.setPosition(min(pos+len(q), self.editor.document().characterCount()), QTextCursor.KeepAnchor)
         self.editor.setTextCursor(cursor); self.editor.ensureCursorVisible()
+        self._flash_line(pos)
+
+    def _flash_line(self, pos, ms=1500):
+        """검색 결과로 이동한 줄 전체를 노란 배경으로 잠깐 표시 (ms 후 자동 해제)"""
+        sel = QTextEdit.ExtraSelection()
+        sel.format.setBackground(QColor("#fff176"))
+        sel.format.setProperty(QTextFormat.FullWidthSelection, True)
+        sel.cursor = QTextCursor(self.editor.document())
+        sel.cursor.setPosition(pos)
+        sel.cursor.clearSelection()
+        self.editor.setExtraSelections([sel])
+        t = getattr(self, '_flash_timer', None)
+        if t is None:
+            t = self._flash_timer = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(lambda: self.editor.setExtraSelections([]))
+        t.start(ms)   # 연속 클릭 시 타이머 재시작 → 마지막 줄 기준으로 해제
 
     # ────────────────────────────────────────────────────────────
     #  날짜 점프
