@@ -1345,12 +1345,6 @@ class Editor(QMainWindow):
         bf.setBackground(QColor(Qt.transparent) if cur_bg == color else color)
         c.setBlockFormat(bf)
 
-    def _apply_line_size(self, n):
-        sz = float(max(8, self.alt_base-(n-1)))
-        c = self._cur_editor().textCursor()
-        c.select(QTextCursor.BlockUnderCursor)
-        fmt = c.charFormat(); fmt.setFontPointSize(sz); c.mergeCharFormat(fmt)
-
     def _apply_heading(self, level):
         sizes = {1:24, 2:20, 3:16}
         c = self._cur_editor().textCursor()
@@ -1421,15 +1415,23 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     HELP_ITEMS = [
         ("글자 크기", [
-            ("Alt+1 / Alt+2", "커서가 있는 줄 전체 1pt 키우기 / 줄이기 (누를 때마다)"),
-            ("Alt+3 ~ Alt+9", "줄 전체를 단계 크기로 지정 (툴바 기준값에서 숫자마다 1pt씩 작게)"),
-            ("Ctrl+Alt+1", "줄 전체 2pt 키우기 + 굵게"),
-            ("Ctrl+Alt+2", "줄 전체 2pt 줄이기"),
+            ("Alt+1", "커서가 있는 줄 전체 1pt 키우기 (누를 때마다, 여러 줄 선택 시 그 줄들)"),
+            ("Alt+2", "커서가 있는 줄 전체 1pt 줄이기"),
             ("Ctrl+]", "선택한 글자만 1pt 키우기"),
             ("Ctrl+[", "선택한 글자만 1pt 줄이기"),
+            ("Ctrl+Alt+1", "줄 전체 2pt 키우기 + 굵게 (강조)"),
+            ("Ctrl+Alt+2", "줄 전체 2pt 줄이기"),
         ]),
         ("서식", [
-            ("Ctrl+1 ~ Ctrl+7", "하이라이트 색 적용"),
+            ("Ctrl+1 ~ Ctrl+7", "하이라이트 색 적용 (1~7번 색)"),
+            ("툴바 B / I / U / S", "굵게 / 기울임 / 밑줄 / 취소선"),
+            ("툴바 H1 / H2 / H3", "제목 크기 (24 / 20 / 16pt, 굵게)"),
+        ]),
+        ("편집 기본", [
+            ("Ctrl+Z / Ctrl+Y", "실행 취소 / 다시 실행 (툴바 ↩ ↪)"),
+            ("Ctrl+X / Ctrl+C / Ctrl+V", "잘라내기 / 복사 / 붙여넣기 (이미지 붙여넣기 가능)"),
+            ("Ctrl+A", "전체 선택"),
+            ("트리거 입력 후 ↵", "스니펫 펼치기 (툴바 ✂️스니펫에서 등록)"),
         ]),
         ("날짜 / 시간 입력 (왼쪽 본문)", [
             ("0+MMDD ↵", "날짜 헤더 블록 생성 (예: 0+1203 ↵)"),
@@ -1437,14 +1439,15 @@ class Editor(QMainWindow):
             ("00+HHMM ↵", "시간 입력 (예: 00+0930 ↵ → 09:30)"),
             ("Ctrl+D", "오늘 날짜 헤더 /MM.DD 요일/ 삽입"),
             ("Ctrl+I", "/  / 삽입 후 커서를 가운데로"),
+            ("날짜 숫자 더블클릭", "12.03 같은 날짜를 /12.03 요일/ 형식으로 바꾸고 메모 열기"),
         ]),
         ("이동 / 검색", [
             ("Ctrl+↑ / Ctrl+↓", "이전 / 다음 날짜로 이동"),
             ("Ctrl+F", "검색창으로 이동 (왼쪽 본문)"),
-            ("검색창 Enter", "검색 후 첫 결과로 이동, 한 번 더 Enter → 다음 결과"),
+            ("검색창 ↵", "검색 후 첫 결과로 이동, 한 번 더 ↵ → 다음 결과"),
             ("Alt+↓ / Alt+↑", "검색 결과 다음 / 이전으로 이동"),
             ("Ctrl+Alt+F", "복합 검색"),
-            ("Ctrl+클릭", "클릭한 단어를 모든 날짜에서 검색"),
+            ("Ctrl+클릭", "클릭한 단어를 모든 날짜(본문 + 메모)에서 검색"),
             ("캘린더 날짜 클릭", "본문의 해당 날짜로 이동"),
             ("<파일명> 클릭", "해당 파일 열기"),
         ]),
@@ -1452,30 +1455,28 @@ class Editor(QMainWindow):
             ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
         ]),
         ("날짜별 계산표 (우클릭)", [
-            ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 섹션 어디서나 / 오른쪽 메모에서 우클릭"),
-            ("📊 계산표", "오른쪽 메모 아래에 엑셀 표 표시, 셀에 값과 수식 입력 (자동 저장)"),
-            ("📈 옵션 매수 양식", "콜·풋 매수, 콜·풋 스프레드 양식을 표에 넣음. 노란 칸 입력 → 목표 매도 / 예상 손익 자동"),
-            ("주황 점 / 📊", "계산표가 저장된 날짜 (캘린더 / 날짜 목록). 날짜를 바꾸면 계산표도 따라 바뀜"),
-            ("✕ 계산표 닫기", "열려 있는 날짜에서 다시 우클릭하면 닫기 메뉴 (표 위 ✕ 닫기 버튼도 가능)"),
+            ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 섹션 어디서나 / 오른쪽 메모에서"),
+            ("📊 계산표", "오른쪽 메모 아래에 엑셀 표 표시 (입력할 때마다 자동 저장)"),
+            ("📈 옵션 매수 양식", "콜·풋 매수, 콜·풋 스프레드 양식. 노란 칸 입력 → 목표 매도 / 예상 손익 / 수수료 자동"),
+            ("✕ 계산표 닫기", "열려 있는 날짜에서 다시 우클릭 (표 위 ✕ 닫기 버튼도 가능)"),
             ("🌐 English / 한글", "계산표 위 버튼: 양식 라벨을 영어 ↔ 한글로 전환"),
             ("📉 차트 추가", "가격 차트 / 그릭스 메뉴 (준비 중)"),
+            ("주황 점 / 📊", "계산표가 저장된 날짜 (캘린더 / 날짜 목록)"),
         ]),
-        ("계산표 수식 ('='로 시작)", [
-            ("=A1+B1*2", "사칙연산, ^ 거듭제곱, 5% 같은 퍼센트"),
-            ("=SUM(A1:A10)", "합계 · AVERAGE · MIN · MAX · COUNT · ROUND · ABS"),
-            ("=PMT(5%/12,36,-10000000)", "월 상환액 (PV · FV · PMT · NPER, 나가는 돈은 음수)"),
-            ("=NPV(10%,B2:B6)", "순현재가치"),
-            ("=IRR(B1:B6)", "내부수익률 (첫 값은 보통 음수 투자금)"),
-            ("=OPTFEE(B2,B3,B5,B8)", "옵션 수수료 (브로커, 상품, 프리미엄, 수량): IBKR Tiered·Fixed / Tradier Pro"),
-            ("경고 줄 (자동)", "🔴 수수료 비중 10% 초과 · 🟠 주문당 최소 $1.00 / SPY 매도 다리 조기 배정 · 🟡 프리미엄 $0.05 미만"),
-            ("Enter", "입력 후 아래 칸으로 이동 (엑셀처럼)"),
+        ("계산표 안에서", [
+            ("=로 시작", "수식 (예: =A1+B1*2, ^ 거듭제곱, 5% 퍼센트)"),
+            ("↵", "입력 후 아래 칸으로 이동 (엑셀처럼)"),
             ("Delete / Ctrl+C", "선택 셀 지우기 / 값 복사"),
+            ("=SUM(A1:A10)", "합계 · AVERAGE · MIN · MAX · COUNT · ROUND · ABS"),
+            ("=PMT(5%/12,36,-10000)", "재무: PV · FV · PMT · NPER · NPV · IRR"),
+            ("=OPTFEE(B2,B3,B5,B8)", "옵션 수수료 (브로커, 상품, 프리미엄, 수량)"),
+            ("경고 줄 (자동)", "🔴 수수료 비중 10% 초과 · 🟠 최소 $1.00 / SPY 조기 배정 · 🟡 프리미엄 $0.05 미만"),
         ]),
         ("파일", [
             ("Ctrl+S / Alt+S", "저장"),
             ("Alt+O", "파일 열기"),
-            ("F1", "이 도움말"),
             ("프로그램 시작", "마지막으로 작업하던 파일이 자동으로 열림"),
+            ("F1 / ❓ 도움말", "이 도움말"),
         ]),
     ]
 
@@ -2061,10 +2062,6 @@ class Editor(QMainWindow):
         # Alt+1 / Alt+2: 줄 전체 크게 / 작게 (누를 때마다 1pt)
         QShortcut(QKeySequence("Alt+1"),self).activated.connect(lambda: self._resize_selection(1, True))
         QShortcut(QKeySequence("Alt+2"),self).activated.connect(lambda: self._resize_selection(-1, True))
-        # Alt+3 ~ Alt+9: 기존처럼 줄 크기를 단계값으로 지정 (기준값 - (n-1))
-        for i in range(3,10):
-            QShortcut(QKeySequence(f"Alt+{i}"),self).activated.connect(
-                lambda n=i: self._apply_line_size(n))
         QShortcut(QKeySequence("Ctrl+Alt+1"),self).activated.connect(lambda: self._emphasize(2))
         QShortcut(QKeySequence("Ctrl+Alt+2"),self).activated.connect(lambda: self._emphasize(-2))
         QShortcut(QKeySequence("Ctrl+Down"), self).activated.connect(lambda: self._jump_date(1))
