@@ -10,11 +10,13 @@ from datetime import datetime, date
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
+from keyword_highlight import KeywordRuleSet, KeywordHighlighter, KeywordRulesDialog
 
 BASE_DIR     = "/home/netforce/trading_terminal/word_editor"
 SAVE_DIR     = os.path.join(BASE_DIR, "data")
 BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
 SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
+KEYWORD_FILE = os.path.join(BASE_DIR, "_keyword_rules.json")
 os.makedirs(SAVE_DIR,   exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
@@ -86,8 +88,11 @@ def filename_to_date_key(fn: str) -> str:
 #  Syntax Highlighter
 # ────────────────────────────────────────────────────────────────
 class DateHighlighter(QSyntaxHighlighter):
-    def __init__(self, doc):
+    def __init__(self, doc, keyword_rules=None):
         super().__init__(doc)
+        self.keyword_rules = keyword_rules
+        if keyword_rules is not None:
+            keyword_rules.register(self)
         self.date_fmt = QTextCharFormat()
         self.date_fmt.setForeground(QColor("#1a73e8"))
         self.date_fmt.setFontWeight(QFont.Bold)
@@ -105,6 +110,9 @@ class DateHighlighter(QSyntaxHighlighter):
             self.setFormat(m.start(), m.end()-m.start(), self.sep_fmt)
         for m in re.finditer(r'<[^<>\n]+>', text):
             self.setFormat(m.start(), m.end()-m.start(), self.link_fmt)
+        # 사용자 키워드 서식 (🖍키워드 패널에서 설정)
+        if self.keyword_rules is not None:
+            self.keyword_rules.apply(self, text)
 
 # ────────────────────────────────────────────────────────────────
 #  EditorWidget  (왼쪽·오른쪽 공통)
@@ -281,6 +289,7 @@ class DetailPanel(QWidget):
             "   날짜가 선택되지 않은 상태에서도\n"
             "   자유롭게 메모할 수 있습니다.")
         self.editor.textChanged.connect(self._on_text_changed)
+        self._kw_hl = KeywordHighlighter(self.editor.document(), self.win.keyword_rules)
         lay.addWidget(self.editor)
 
     # ── 외부 호출 ─────────────────────────────────────────────
@@ -636,6 +645,7 @@ class Editor(QMainWindow):
         self._sort_order = 'asc'
         self._building   = False
         self.snippets    = self._load_snippets()
+        self.keyword_rules = KeywordRuleSet(KEYWORD_FILE)
         self.current_file = None          # 왼쪽 메인 파일 경로
         self._detail_dir  = None          # 세부 파일 폴더
         self._cur_date_key = None         # 현재 감지된 날짜 키
@@ -706,6 +716,7 @@ class Editor(QMainWindow):
         tbtn("🔄백업복구",          self._restore_backup)
         tbtn("📄워드열기",          self._load_docx)
         tbtn("✂️스니펫",           self._open_snippets)
+        tbtn("🖍키워드",           self._open_keyword_rules, "키워드 자동 서식 (단어별 굵게·색)")
         tbtn("🔄찾아바꾸기",       self._find_replace)
         tb.addSeparator()
         tbtn("H1", lambda: self._apply_heading(1))
@@ -808,7 +819,7 @@ class Editor(QMainWindow):
         self.editor = EditorWidget(self, role='left')
         self.editor.setAcceptRichText(True)
         self.editor.document().setDefaultFont(QFont("맑은 고딕", 12))
-        DateHighlighter(self.editor.document())
+        self._date_hl = DateHighlighter(self.editor.document(), self.keyword_rules)
         self.editor.cursorPositionChanged.connect(self._on_left_cursor_changed)
         self.editor.textChanged.connect(self._on_text_changed)
         left_lay.addWidget(self.editor)
@@ -1498,6 +1509,12 @@ class Editor(QMainWindow):
         if dlg.exec_() == QDialog.Accepted:
             self.snippets = dlg.get_snippets()
             self._save_snippets()
+
+    def _open_keyword_rules(self):
+        dlg = KeywordRulesDialog(self, self.keyword_rules)
+        if dlg.exec_() == QDialog.Accepted:
+            n = sum(1 for r in self.keyword_rules.rules if r["enabled"])
+            self.statusBar().showMessage(f"키워드 규칙 저장됨 ({n}개 사용 중)", 2500)
 
     # ────────────────────────────────────────────────────────────
     #  날짜 트리
