@@ -15,6 +15,7 @@ BASE_DIR     = "/home/netforce/trading_terminal/word_editor"
 SAVE_DIR     = os.path.join(BASE_DIR, "data")
 BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
 SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
+LAST_FILE    = os.path.join(BASE_DIR, "_last_file.json")   # 마지막 작업 파일 (시작 시 자동 열기)
 os.makedirs(SAVE_DIR,   exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
@@ -226,10 +227,14 @@ class EditorWidget(QTextEdit):
         if self.role == 'right':
             key = self.win.detail_panel.current_key()
         else:
-            # 날짜 헤더 줄에서 우클릭 → 그 날짜의 계산 폼
-            line = self.cursorForPosition(e.pos()).block().text()
-            m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
-            if m: key = m.group(1)
+            # 우클릭한 줄이 속한 날짜(위쪽으로 가장 가까운 날짜 헤더)의 계산표
+            block = self.cursorForPosition(e.pos()).block()
+            while block.isValid():
+                m = re.search(r'/\s*(\d{2}\.\d{2}\s+[가-힣]+요일)\s*/', block.text())
+                if m: key = re.sub(r'\s+', ' ', m.group(1)); break
+                if block.text().strip() == '/===/' and block != self.cursorForPosition(e.pos()).block():
+                    break                           # 다른 날짜 섹션 밖
+                block = block.previous()
         if key or self.role == 'right':
             menu.addSeparator()
             self.win._add_form_actions(menu, key)
@@ -714,6 +719,32 @@ class Editor(QMainWindow):
         self._init_ui()
         self._init_shortcuts()
         self._init_autosave()
+        QTimer.singleShot(0, self._restore_last_file)
+
+    # ── 마지막 작업 파일 ─────────────────────────────────────────
+    def _remember_file(self):
+        if not self.current_file: return
+        try:
+            with open(LAST_FILE, 'w', encoding='utf-8') as f:
+                json.dump({'path': self.current_file}, f, ensure_ascii=False)
+        except Exception: pass
+
+    def _restore_last_file(self):
+        """프로그램 시작 시 마지막으로 작업하던 파일 자동 열기"""
+        try:
+            with open(LAST_FILE, encoding='utf-8') as f:
+                path = json.load(f).get('path')
+        except Exception:
+            return
+        if not path or not os.path.exists(path) or self.current_file: return
+        with open(path, 'r', encoding='utf-8') as f:
+            self.editor.setHtml(f.read())
+        self.current_file = path
+        self._detail_dir  = self._make_detail_dir(path)
+        self._cur_date_key = None
+        self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
+        self._update_tree()
+        self.statusBar().showMessage(f"마지막 작업 파일 열림: {os.path.basename(path)}", 3000)
 
     # ────────────────────────────────────────────────────────────
     #  UI 초기화
@@ -831,7 +862,7 @@ class Editor(QMainWindow):
         sp_lay.addWidget(srch_lbl)
         srch_row = QHBoxLayout()
         self.search_inp = QLineEdit(); self.search_inp.setPlaceholderText("검색어...")
-        self.search_inp.returnPressed.connect(self._do_search)
+        self.search_inp.returnPressed.connect(self._search_enter)
         srch_btn = QPushButton("검색"); srch_btn.clicked.connect(self._do_search); srch_btn.setFixedWidth(46)
         srch_row.addWidget(self.search_inp); srch_row.addWidget(srch_btn)
         srch_w = QWidget(); srch_w.setLayout(srch_row)
@@ -1382,6 +1413,8 @@ class Editor(QMainWindow):
         ("이동 / 검색", [
             ("Ctrl+↑ / Ctrl+↓", "이전 / 다음 날짜로 이동"),
             ("Ctrl+F", "검색창으로 이동 (왼쪽 본문)"),
+            ("검색창 Enter", "검색 후 첫 결과로 이동, 한 번 더 Enter → 다음 결과"),
+            ("Alt+↓ / Alt+↑", "검색 결과 다음 / 이전으로 이동"),
             ("Ctrl+Alt+F", "복합 검색"),
             ("Ctrl+클릭", "클릭한 단어를 모든 날짜에서 검색"),
             ("캘린더 날짜 클릭", "본문의 해당 날짜로 이동"),
@@ -1391,7 +1424,7 @@ class Editor(QMainWindow):
             ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
         ]),
         ("날짜별 계산표 (우클릭)", [
-            ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 헤더 / 오른쪽 메모에서 우클릭"),
+            ("날짜 우클릭", "캘린더 / 날짜 목록 / 본문 날짜 섹션 어디서나 / 오른쪽 메모에서 우클릭"),
             ("📊 계산표", "오른쪽 메모 아래에 엑셀 표 표시, 셀에 값과 수식 입력 (자동 저장)"),
             ("📈 옵션 매수 양식", "콜·풋 매수, 콜·풋 스프레드 양식을 표에 넣음. 노란 칸 입력 → 목표 매도 / 예상 손익 자동"),
             ("주황 점 / 📊", "계산표가 저장된 날짜 (캘린더 / 날짜 목록). 날짜를 바꾸면 계산표도 따라 바뀜"),
@@ -1414,6 +1447,7 @@ class Editor(QMainWindow):
             ("Ctrl+S / Alt+S", "저장"),
             ("Alt+O", "파일 열기"),
             ("F1", "이 도움말"),
+            ("프로그램 시작", "마지막으로 작업하던 파일이 자동으로 열림"),
         ]),
     ]
 
@@ -1479,6 +1513,7 @@ class Editor(QMainWindow):
             f.write(self.editor.toHtml())
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
+        self._remember_file()
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self.statusBar().showMessage(f"저장됨: {os.path.basename(path)}", 3000)
 
@@ -1527,6 +1562,7 @@ class Editor(QMainWindow):
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
         self._cur_date_key = None
+        self._remember_file()
         self.setWindowTitle(f"문서 편집기 v2 — {chosen}")
         self._update_tree()
         self.statusBar().showMessage(f"불러옴: {chosen}", 3000)
@@ -1567,6 +1603,7 @@ class Editor(QMainWindow):
         self.editor.setHtml(raw)
         self.current_file = found
         self._detail_dir  = self._make_detail_dir(found)
+        self._remember_file()
         self._cur_date_key = None
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(found)}")
         self._update_tree()
@@ -1883,11 +1920,31 @@ class Editor(QMainWindow):
         while True:
             cursor = doc.find(q, cursor)
             if cursor.isNull(): break
-            found.append((cursor.blockNumber()+1, cursor.block().text().strip()[:50], cursor.position()))
+            found.append((cursor.blockNumber()+1, cursor.block().text().strip()[:50], cursor.selectionStart()))
         self.search_count.setText(f"총 {len(found)}건")
         for ln, line_text, pos in found:
             it = QListWidgetItem(f"[{ln}] {line_text}"); it.setData(Qt.UserRole, pos)
             self.search_list.addItem(it)
+
+    def _search_enter(self):
+        """검색창 Enter: 새 검색어면 검색 후 첫 결과로, 같은 검색어면 다음 결과로"""
+        q = self.search_inp.text().strip()
+        if q and q == getattr(self, '_last_query', None) and self.search_list.count():
+            self._search_step(1); return
+        self._last_query = q
+        self._do_search()
+        if self.search_list.count():
+            self.search_list.setCurrentRow(0)
+            self._search_jump(self.search_list.item(0))
+
+    def _search_step(self, d):
+        """Alt+↓ / Alt+↑: 검색 결과 다음 / 이전 (끝에서 처음으로 순환)"""
+        n = self.search_list.count()
+        if not n: return
+        row = (self.search_list.currentRow() + d) % n if self.search_list.currentRow() >= 0 else 0
+        self.search_list.setCurrentRow(row)
+        self._search_jump(self.search_list.item(row))
+        self.search_count.setText(f"{row + 1} / {n}건")
 
     def _search_jump(self, item):
         pos = item.data(Qt.UserRole)
@@ -1983,6 +2040,8 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Ctrl+]"),    self).activated.connect(lambda: self._resize_selection(1))
         QShortcut(QKeySequence("Ctrl+["),    self).activated.connect(lambda: self._resize_selection(-1))
         QShortcut(QKeySequence("F1"),        self).activated.connect(self._show_help)
+        QShortcut(QKeySequence("Alt+Down"),  self).activated.connect(lambda: self._search_step(1))
+        QShortcut(QKeySequence("Alt+Up"),    self).activated.connect(lambda: self._search_step(-1))
         QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
