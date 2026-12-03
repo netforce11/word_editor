@@ -83,6 +83,17 @@ def filename_to_date_key(fn: str) -> str:
     """'12.02_월요일.html' → '12.02 월요일'"""
     return fn.replace('_', ' ').replace('.html', '')
 
+_IMG_TAG = re.compile(r'<img\b[^>]*>', re.IGNORECASE)
+
+def html_to_text(raw: str) -> str:
+    """
+    HTML → 글자만. 검색/미리보기용이라 이미지는 필요 없음:
+    <img src="data:...base64"> 를 먼저 지워서 QTextDocument가 이미지를 디코딩(가로×세로×4바이트)하지 않게 함.
+    """
+    tmp = QTextDocument()
+    tmp.setHtml(_IMG_TAG.sub('', raw))
+    return tmp.toPlainText()
+
 # ────────────────────────────────────────────────────────────────
 #  Syntax Highlighter
 # ────────────────────────────────────────────────────────────────
@@ -280,6 +291,8 @@ class EditorWidget(QTextEdit):
             menu.addSeparator()
             self.win._add_form_actions(menu, key)
         menu.exec_(e.globalPos())
+        # createStandardContextMenu()의 메뉴는 에디터가 부모라 GC로 안 사라짐 → 우클릭마다 쌓이던 것 정리
+        menu.deleteLater()
 
     def _word_at(self, cursor):
         """커서 위치의 단어 반환 (한글/영문/숫자)"""
@@ -305,7 +318,7 @@ class DetailPanel(QWidget):
         self._dirty      = False
         self._loading    = False
         # 자동저장 타이머 (입력 후 2초)
-        self._autosave_timer = QTimer()
+        self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
         self._autosave_timer.setInterval(2000)
         self._autosave_timer.timeout.connect(self._autosave)
@@ -373,7 +386,8 @@ class DetailPanel(QWidget):
         """계산표를 메모 아래에 표시. 처음 쓸 때만 mini_sheet 모듈을 불러옴."""
         if self.sheet_widget is None:
             from mini_sheet import MiniSheetWidget
-            self.sheet_widget = MiniSheetWidget(on_saved=self.win._on_form_saved)
+            self.sheet_widget = MiniSheetWidget(on_saved=self.win._on_form_saved,
+                                                on_close=self._release_sheet)
             self.v_split.addWidget(self.sheet_widget)
             self.v_split.setStretchFactor(0, 1); self.v_split.setStretchFactor(1, 1)
         self.sheet_widget.load(self._sheet_path(), self._cur_key or "날짜 없음")
@@ -386,13 +400,22 @@ class DetailPanel(QWidget):
             self.sheet_widget.table.setFocus()
 
     def _sync_sheet(self):
-        """날짜가 바뀌면 그 날짜의 계산표로 전환 (없으면 숨김)"""
+        """날짜가 바뀌면 그 날짜의 계산표로 전환 (없으면 표 위젯 자체를 해제)"""
         path = self._sheet_path()
         if path and os.path.exists(path):
             self.show_sheet()
-        elif self.sheet_widget is not None:
-            self.sheet_widget.load(path, self._cur_key or "날짜 없음")
-            self.sheet_widget.hide()
+        else:
+            self._release_sheet()
+
+    def _release_sheet(self):
+        """
+        계산표를 닫거나 계산표 없는 날짜로 가면 위젯(표 칸 320개 + 셀 캐시)을 해제.
+        숨겨만 두면 한 번 연 뒤로는 프로그램 끝날 때까지 메모리에 남음. 다시 열 때 새로 만듦.
+        """
+        sw, self.sheet_widget = self.sheet_widget, None
+        if sw is not None:
+            sw.hide()
+            sw.deleteLater()   # ✕ 버튼 클릭 처리 중일 수 있어 즉시 삭제하지 않고 다음 이벤트 루프에서
 
     # ── 외부 호출 ─────────────────────────────────────────────
     def switch_to(self, date_key: str, detail_dir: str):
@@ -403,8 +426,8 @@ class DetailPanel(QWidget):
         """
         if date_key == self._cur_key:
             return
-        # 현재 저장
-        self.save_current(silent=True)
+        # 현재 저장 (바뀐 게 있을 때만 — 안 바뀌었으면 toHtml 문자열을 만들 필요 없음)
+        self.save_if_dirty()
         # 새 파일 로드
         self._cur_key = date_key
         fn = date_key_to_filename(date_key)
@@ -424,10 +447,15 @@ class DetailPanel(QWidget):
             self._dirty = False
             if not silent:
                 self.lbl_saved.setText("저장됨 ✓")
-                QTimer.singleShot(2500, lambda: self.lbl_saved.setText(""))
+                QTimer.singleShot(2500, self.lbl_saved.clear)
         except Exception as ex:
             if not silent:
                 QMessageBox.critical(self.win, "저장 오류", str(ex))
+
+    def save_if_dirty(self):
+        if self._dirty:
+            self._autosave_timer.stop()
+            self.save_current(silent=True)
 
     def get_editor(self):
         return self.editor
@@ -441,7 +469,7 @@ class DetailPanel(QWidget):
         results: [(date_key, source, [line, ...]), ...]
           source: '본문' | '메모'
         """
-        self.save_current(silent=True)
+        self.save_if_dirty()
         self._cur_key  = None
         self._cur_path = None
         self.lbl_date.setText(f"🔍  '{word}'  검색 결과")
@@ -504,7 +532,7 @@ class DetailPanel(QWidget):
         if self._dirty:
             self.save_current(silent=True)
             self.lbl_saved.setText("자동저장 ✓")
-            QTimer.singleShot(2000, lambda: self.lbl_saved.setText(""))
+            QTimer.singleShot(2000, self.lbl_saved.clear)
 
     def _clear_editor(self):
         ans = QMessageBox.question(
@@ -697,6 +725,10 @@ class CompoundSearchDialog(QDialog):
             elif cur_key and cur_key in selected_keys and line.strip():
                 section_lines.setdefault(cur_key, []).append((ln, line))
         self._results = []
+        # 줄 시작 위치를 한 번만 계산 (예전엔 결과마다 lines[:ln-1] 리스트를 새로 만들어 합산)
+        starts, acc = [], 0
+        for l in lines:
+            starts.append(acc); acc += len(l) + 1
         for dk in self._all_keys:
             if dk not in selected_keys: continue
             for ln, line_text in section_lines.get(dk, []):
@@ -708,7 +740,7 @@ class CompoundSearchDialog(QDialog):
                     if kw_c in check: matched.append(kw)
                     else: all_match = False; break
                 if all_match:
-                    char_pos = sum(len(l)+1 for l in lines[:ln-1])
+                    char_pos = starts[ln-1]
                     self._results.append((dk, ln, line_text.strip()[:80], ', '.join(matched), char_pos))
         self._populate_table()
 
@@ -751,7 +783,8 @@ class Editor(QMainWindow):
         self.current_file = None          # 왼쪽 메인 파일 경로
         self._detail_dir  = None          # 세부 파일 폴더
         self._cur_date_key = None         # 현재 감지된 날짜 키
-        self._cursor_track_timer = QTimer()
+        self._backup_needed = False       # 마지막 백업 뒤 왼쪽 본문이 바뀌었는지
+        self._cursor_track_timer = QTimer(self)
         self._cursor_track_timer.setSingleShot(True)
         self._cursor_track_timer.setInterval(300)
         self._cursor_track_timer.timeout.connect(self._detect_active_date)
@@ -1127,11 +1160,7 @@ class Editor(QMainWindow):
                 fp = os.path.join(self._detail_dir, fn)
                 try:
                     with open(fp, 'r', encoding='utf-8') as f:
-                        raw = f.read()
-                    # HTML → 텍스트
-                    tmp = QTextDocument()
-                    tmp.setHtml(raw)
-                    plain = tmp.toPlainText()
+                        plain = html_to_text(f.read())   # 이미지는 디코딩하지 않음
                     matched = [l for l in plain.split('\n')
                                if word.lower() in l.lower() and l.strip()]
                     if matched:
@@ -1218,22 +1247,30 @@ class Editor(QMainWindow):
 
     def _detect_active_date(self):
         """커서 위치 기준으로 현재 활성 날짜 섹션 감지"""
-        cursor  = self.editor.textCursor()
-        cur_pos = cursor.position()
-        text    = self.editor.toPlainText()
-        lines   = text.split('\n')
-
+        # 커서 줄에서 위로 올라가며 가장 가까운 날짜 헤더 / 구분자를 찾음.
+        # (예전엔 커서가 움직일 때마다 toPlainText()로 문서 전체를 복사 + split 했음)
+        cursor = self.editor.textCursor()
+        block  = cursor.block()
+        # 한 블록 안의 줄바꿈(Shift+Enter, U+2028)도 줄로 취급 — 커서 줄까지만
+        lines  = block.text().split('\u2028')
+        upto, n = cursor.positionInBlock(), 0
+        for i, line in enumerate(lines):
+            if n > upto:
+                lines = lines[:i]; break
+            n += len(line) + 1
         active_key = None
-        char_count = 0
-        for line in lines:
-            if char_count > cur_pos:
-                break
-            m = parse_date_key(line)
-            if m:
-                active_key = m
-            elif line.strip() == '/===/':
-                active_key = None
-            char_count += len(line) + 1
+        while True:
+            for line in reversed(lines):
+                m = parse_date_key(line)
+                if m:
+                    active_key = m; break
+                if line.strip() == '/===/':
+                    break
+            else:
+                block = block.previous()
+                if block.isValid():
+                    lines = block.text().split('\u2028'); continue
+            break
 
         if active_key and active_key != self._cur_date_key:
             self._cur_date_key = active_key
@@ -1574,6 +1611,7 @@ class Editor(QMainWindow):
         btn = QPushButton("닫기"); btn.clicked.connect(dlg.accept)
         lay.addWidget(view); lay.addWidget(btn)
         dlg.exec_()
+        dlg.deleteLater()   # 부모(self)가 있어 닫아도 남아 있음 → F1 누를 때마다 쌓이던 것 정리
 
     # ────────────────────────────────────────────────────────────
     #  날짜 삽입
@@ -1719,6 +1757,12 @@ class Editor(QMainWindow):
     #  백업
     # ────────────────────────────────────────────────────────────
     def _auto_backup(self):
+        # 1분마다 실행되지만 내용이 안 바뀌었으면 건너뜀.
+        # (예전엔 매번 toHtml()로 이미지 base64까지 포함한 문서 전체 문자열을 만들고 파일을 썼음)
+        self.detail_panel.save_if_dirty()
+        if not self._backup_needed:
+            return
+        self._backup_needed = False
         now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         # 왼쪽 메인
         if self.current_file:
@@ -1730,8 +1774,6 @@ class Editor(QMainWindow):
             with open(bk_path, 'w', encoding='utf-8') as f:
                 f.write(self.editor.toHtml())
         except: pass
-        # 오른쪽 현재 세부
-        self.detail_panel.save_current(silent=True)
         # 오래된 백업 정리
         try:
             all_f = sorted([f for f in os.listdir(BACKUP_DIR) if f.endswith('.html')], reverse=True)
@@ -1767,7 +1809,7 @@ class Editor(QMainWindow):
             if not item: return
             try:
                 with open(os.path.join(BACKUP_DIR,item.data(Qt.UserRole)),'r',encoding='utf-8') as f: raw=f.read()
-                tmp=QTextDocument(); tmp.setHtml(raw); preview.setPlainText(tmp.toPlainText()[:300])
+                preview.setPlainText(html_to_text(raw)[:300])   # 이미지 디코딩 없이 미리보기
             except: pass
         lst.currentItemChanged.connect(lambda a,b: on_sel())
         def do_restore():
@@ -1786,6 +1828,7 @@ class Editor(QMainWindow):
         b2=QPushButton("닫기"); b2.clicked.connect(dlg.reject)
         btn_row.addWidget(b1); btn_row.addStretch(); btn_row.addWidget(b2)
         lay.addLayout(btn_row); dlg.exec_()
+        dlg.deleteLater()
 
     # ────────────────────────────────────────────────────────────
     #  찾아바꾸기
@@ -1817,6 +1860,7 @@ class Editor(QMainWindow):
             count_lbl.setText(f"{count}개 바꿨습니다")
         btn_all.clicked.connect(do_replace)
         find_inp.setText("0/"); repl_inp.setText("/"); dlg.exec_()
+        dlg.deleteLater()
 
     # ────────────────────────────────────────────────────────────
     #  스니펫
@@ -1826,11 +1870,13 @@ class Editor(QMainWindow):
         if dlg.exec_() == QDialog.Accepted:
             self.snippets = dlg.get_snippets()
             self._save_snippets()
+        dlg.deleteLater()
 
     # ────────────────────────────────────────────────────────────
     #  날짜 트리
     # ────────────────────────────────────────────────────────────
     def _on_text_changed(self):
+        self._backup_needed = True
         self._tree_update_timer.start()
 
     def _parse_dates(self, text):
@@ -1849,7 +1895,8 @@ class Editor(QMainWindow):
     def _update_tree(self):
         if self._building or not hasattr(self,'tree'): return
         self._building = True
-        dates = self._parse_dates(self.editor.toPlainText())
+        text  = self.editor.toPlainText()      # 한 번만 복사해서 캘린더 표시에도 재사용
+        dates = self._parse_dates(text)
         keys = sorted(dates, key=lambda d: (
             int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
         ), reverse=(self._sort_order=='desc'))
@@ -1874,7 +1921,7 @@ class Editor(QMainWindow):
                 item.addChild(ch)
             self.tree.addTopLevelItem(item); item.setExpanded(True)
         self._building = False
-        self._update_cal_marks()
+        self._update_cal_marks(text, form_keys)
 
     def _sort_tree(self, order):
         self._sort_order = order; self._update_tree()
@@ -1905,8 +1952,8 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     #  캘린더
     # ────────────────────────────────────────────────────────────
-    def _update_cal_marks(self):
-        text = self.editor.toPlainText()
+    def _update_cal_marks(self, text=None, form_keys=None):
+        if text is None: text = self.editor.toPlainText()
         hfmt = QTextCharFormat(); hfmt.setForeground(QColor("#1a73e8")); hfmt.setFontWeight(QFont.Bold)
         self.calendar.setDateTextFormat(QDate(), QTextCharFormat())
         for m in re.finditer(r'/(\d{2})\.(\d{2})\s+[가-힣]+요일/', text):
@@ -1915,7 +1962,7 @@ class Editor(QMainWindow):
                 self.calendar.setDateTextFormat(qd, hfmt)
             except: pass
         marks = set()
-        for k in self._form_keys():
+        for k in (form_keys if form_keys is not None else self._form_keys()):
             qd = self._key_to_qdate(k)
             if qd is not None: marks.add(qd)
         self.calendar.form_dates = marks
@@ -1991,6 +2038,7 @@ class Editor(QMainWindow):
         if not key: return
         menu = QMenu(self); self._add_form_actions(menu, key)
         menu.exec_(self.tree.viewport().mapToGlobal(pos))
+        menu.deleteLater()   # 우클릭할 때마다 메뉴가 self 아래 쌓이던 것 정리
 
     def eventFilter(self, obj, e):
         # 캘린더 날짜 우클릭: 먼저 그 날짜를 선택한 뒤 폼 메뉴 표시
@@ -2002,6 +2050,7 @@ class Editor(QMainWindow):
             key = self._qdate_to_key(self.calendar.selectedDate())
             menu = QMenu(self); self._add_form_actions(menu, key)
             menu.exec_(e.globalPos())
+            menu.deleteLater()
             return True
         return super().eventFilter(obj, e)
 
@@ -2020,7 +2069,7 @@ class Editor(QMainWindow):
 
     def _do_search(self):
         q = self.search_inp.text().strip()
-        self.search_list.clear(); self._search_positions = []
+        self.search_list.clear()
         if not q: self.search_count.setText(""); return
         doc = self.editor.document()
         cursor = QTextCursor(doc); found = []
@@ -2110,6 +2159,8 @@ class Editor(QMainWindow):
             parse_dates_fn= self._parse_dates,
             scroll_to_fn  = self._scroll_to_pos,
         )
+        # 모달이 아니라서 닫혀도 부모(self) 아래 남아 있었음 → 닫으면 결과 표와 함께 해제
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
         dlg.show()
 
     # ────────────────────────────────────────────────────────────
@@ -2146,6 +2197,7 @@ class Editor(QMainWindow):
             self.statusBar().showMessage(f"추출 저장: {os.path.basename(path)}",3000)
         save_btn.clicked.connect(save_ex)
         lay.addWidget(view); lay.addWidget(save_btn); dlg.exec_()
+        dlg.deleteLater()   # 추출 텍스트 전체를 들고 있는 QTextEdit 해제
 
     # ────────────────────────────────────────────────────────────
     #  단축키 / 자동저장
@@ -2172,16 +2224,16 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
 
     def _init_autosave(self):
-        self.autosave_timer = QTimer()
+        self.autosave_timer = QTimer(self)
         self.autosave_timer.setInterval(30000)
         self.autosave_timer.timeout.connect(lambda: self.auto_save and self._save_current())
         self.chk_auto.stateChanged.connect(
             lambda s: self.autosave_timer.start() if s else self.autosave_timer.stop())
-        self.backup_timer = QTimer()
+        self.backup_timer = QTimer(self)
         self.backup_timer.setInterval(60000)
         self.backup_timer.timeout.connect(self._auto_backup)
         self.backup_timer.start()
-        self._tree_update_timer = QTimer()
+        self._tree_update_timer = QTimer(self)
         self._tree_update_timer.setSingleShot(True)
         self._tree_update_timer.setInterval(500)
         self._tree_update_timer.timeout.connect(self._update_tree)

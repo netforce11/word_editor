@@ -769,6 +769,8 @@ class MiniSheetWidget(QWidget):
             except Exception:
                 d = {}
         self.sheet, self.styles = Sheet(d.get('cells', {})), dict(d.get('styles', {}))
+        if self.table.rowCount() > ROWS:
+            self.table.setRowCount(ROWS)   # 앞 날짜에서 늘어난 행(칸 아이템)은 버림, 필요하면 _fill이 다시 늘림
         self.lang = d.get('lang', 'ko')
         self.btn_lang.setText("🌐 한글" if self.lang == 'en' else "🌐 English")
         self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
