@@ -166,10 +166,17 @@ class EditorWidget(QTextEdit):
         cursor.insertText(header)
         self.setTextCursor(cursor)
 
+    PASTE_MAX_W = 500   # 붙여넣는 이미지의 최대 가로(px). 패널이 더 좁으면 패널 너비
+
     def insertFromMimeData(self, source):
         if source.hasImage():
             img = source.imageData()
             if isinstance(img, QImage) and not img.isNull():
+                # 너무 크면 비율 유지하며 축소 (픽셀 자체를 줄여 파일·메모리도 절약)
+                max_w = min(self.PASTE_MAX_W,
+                            max(100, self.viewport().width() - 40))
+                if img.width() > max_w:
+                    img = img.scaledToWidth(max_w, Qt.SmoothTransformation)
                 buf = QByteArray()
                 buf_io = QBuffer(buf)
                 buf_io.open(QIODevice.WriteOnly)
@@ -179,10 +186,40 @@ class EditorWidget(QTextEdit):
                 cursor = self.textCursor()
                 cursor.insertHtml(
                     f'<img src="data:image/png;base64,{b64}" '
-                    f'style="max-width:100%;height:auto;" /><br/>'
+                    f'width="{img.width()}" height="{img.height()}" /><br/>'
                 )
                 return
         super().insertFromMimeData(source)
+
+    def _image_cursor_at(self, pos):
+        """pos 위치의 이미지 문자를 선택한 커서 (이미지가 아니면 None)"""
+        c = self.cursorForPosition(pos)
+        p = c.position()
+        for start in (p, p - 1):          # 커서 오른쪽/왼쪽 글자 확인
+            if start < 0 or start + 1 >= self.document().characterCount(): continue
+            sel = QTextCursor(self.document())
+            sel.setPosition(start)
+            sel.setPosition(start + 1, QTextCursor.KeepAnchor)
+            if sel.charFormat().isImageFormat() and sel.selectedText() == '\ufffc':
+                return sel
+        return None
+
+    def _resize_image(self, sel):
+        """우클릭 → 이미지 크기 조정: 너비(px) 입력, 높이는 비율 유지"""
+        fmt = sel.charFormat().toImageFormat()
+        res = self.document().resource(QTextDocument.ImageResource, QUrl(fmt.name()))
+        nat = res if isinstance(res, QImage) else (res.toImage() if isinstance(res, QPixmap) else QImage())
+        nat_w, nat_h = (nat.width(), nat.height()) if not nat.isNull() else (0, 0)
+        cur_w = fmt.width() or nat_w or 300
+        cur_h = fmt.height() or nat_h or cur_w
+        ratio = (nat_h / nat_w) if nat_w else (cur_h / cur_w)
+        hint = f" (원본 {nat_w}×{nat_h})" if nat_w else ""
+        w, ok = QInputDialog.getInt(self, "이미지 크기 조정",
+                                    f"너비(px){hint}:", int(round(cur_w)), 20, 5000, 10)
+        if not ok: return
+        fmt.setWidth(w)
+        fmt.setHeight(max(1, round(w * ratio)))
+        sel.setCharFormat(fmt)
 
     def mousePressEvent(self, e):
         super().mousePressEvent(e)
@@ -223,6 +260,10 @@ class EditorWidget(QTextEdit):
 
     def contextMenuEvent(self, e):
         menu = self.createStandardContextMenu()
+        img_sel = self._image_cursor_at(e.pos())
+        if img_sel is not None:
+            menu.addSeparator()
+            menu.addAction("이미지 크기 조정...", lambda: self._resize_image(img_sel))
         key = None
         if self.role == 'right':
             key = self.win.detail_panel.current_key()
