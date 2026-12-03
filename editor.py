@@ -203,6 +203,13 @@ class EditorWidget(QTextEdit):
             # 변환 완료 후 패널도 바로 열기
             QTimer.singleShot(100, self.win._open_detail_panel)
 
+    def contextMenuEvent(self, e):
+        menu = self.createStandardContextMenu()
+        if self.role == 'right':
+            menu.addSeparator()
+            menu.addAction("📊 계산표", self.win.detail_panel.open_sheet)
+        menu.exec_(e.globalPos())
+
     def _word_at(self, cursor):
         """커서 위치의 단어 반환 (한글/영문/숫자)"""
         c = QTextCursor(cursor)
@@ -319,6 +326,18 @@ class DetailPanel(QWidget):
 
     def get_editor(self):
         return self.editor
+
+    def open_sheet(self):
+        """우클릭 → 📊 계산표: 날짜별 간단 계산표 (처음 열 때만 모듈 로드)"""
+        from mini_sheet import MiniSheetDialog, sheet_path_for
+        path = sheet_path_for(self._cur_path)
+        dlg = getattr(self, '_sheet_dlg', None)
+        if dlg is not None and dlg.isVisible() and dlg.path == path:
+            dlg.raise_(); dlg.activateWindow(); return
+        if dlg is not None:
+            dlg.close()
+        self._sheet_dlg = MiniSheetDialog(self.win, path, self._cur_key or "날짜 없음")
+        self._sheet_dlg.show()
 
     def current_key(self):
         return self._cur_key
@@ -731,7 +750,7 @@ class Editor(QMainWindow):
         tb.addWidget(btn_fix_fmt)
         tb.addSeparator()
 
-        hint = QLabel("  좌=주요내용  우=세부기록(날짜 자동연동) | Alt+1~9:크기 | Ctrl+1~7:하이라이트 | 0+MMDD↵ 날짜헤더")
+        hint = QLabel("  좌=주요내용  우=세부기록(날짜 자동연동) | Alt+1~9:크기 | Ctrl+1~7:하이라이트 | 0+MMDD↵ 날짜헤더 | F1:도움말")
         hint.setObjectName("hint"); tb.addWidget(hint)
 
         # ── 왼쪽 사이드바 ────────────────────────────────────────
@@ -742,7 +761,11 @@ class Editor(QMainWindow):
         sp_lay.setContentsMargins(6,6,6,6); sp_lay.setSpacing(8)
 
         cal_lbl = QLabel("📅 캘린더"); cal_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
-        sp_lay.addWidget(cal_lbl)
+        btn_help = QPushButton("❓ 도움말"); btn_help.setFixedHeight(22)
+        btn_help.setToolTip("단축키 / 사용법 모두 보기 (F1)")
+        btn_help.clicked.connect(self._show_help)
+        cal_row = QHBoxLayout(); cal_row.addWidget(cal_lbl); cal_row.addStretch(); cal_row.addWidget(btn_help)
+        sp_lay.addLayout(cal_row)
         self.calendar = QCalendarWidget()
         self.calendar.setGridVisible(False)
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
@@ -1250,6 +1273,102 @@ class Editor(QMainWindow):
         if delta > 0: fmt.setFontWeight(QFont.Bold)
         c.mergeCharFormat(fmt)
 
+    def _resize_selection(self, delta):
+        """Ctrl+] / Ctrl+[: 선택한 글자만 1pt 키우기/줄이기 (글자별 크기 비율 유지)"""
+        ed = self._cur_editor()
+        c = ed.textCursor()
+        default = ed.document().defaultFont().pointSizeF()
+        if default <= 0: default = 12.0
+        if not c.hasSelection():
+            # 선택이 없으면 앞으로 입력할 글자 크기만 변경
+            cur = ed.currentCharFormat().fontPointSize() or default
+            fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
+            ed.mergeCurrentCharFormat(fmt)
+            return
+        start, end = c.selectionStart(), c.selectionEnd()
+        c.beginEditBlock()
+        block = ed.document().findBlock(start)
+        while block.isValid() and block.position() < end:
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                fs = max(frag.position(), start)
+                fe = min(frag.position()+frag.length(), end)
+                if fs < fe:
+                    cur = frag.charFormat().fontPointSize() or default
+                    fc = QTextCursor(ed.document())
+                    fc.setPosition(fs); fc.setPosition(fe, QTextCursor.KeepAnchor)
+                    fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
+                    fc.mergeCharFormat(fmt)
+                it += 1
+            block = block.next()
+        c.endEditBlock()
+
+    # ────────────────────────────────────────────────────────────
+    #  도움말 (캘린더 위 ❓ 버튼 / F1)
+    # ────────────────────────────────────────────────────────────
+    HELP_ITEMS = [
+        ("글자 크기", [
+            ("Alt+1 ~ Alt+9", "커서가 있는 줄 전체 크기 (Alt+1이 가장 큼, 기준값은 툴바에서 설정)"),
+            ("Ctrl+Alt+1", "줄 전체 2pt 키우기 + 굵게"),
+            ("Ctrl+Alt+2", "줄 전체 2pt 줄이기"),
+            ("Ctrl+]", "선택한 글자만 1pt 키우기"),
+            ("Ctrl+[", "선택한 글자만 1pt 줄이기"),
+        ]),
+        ("서식", [
+            ("Ctrl+1 ~ Ctrl+7", "하이라이트 색 적용"),
+        ]),
+        ("날짜 / 시간 입력 (왼쪽 본문)", [
+            ("0+MMDD ↵", "날짜 헤더 블록 생성 (예: 0+1203 ↵)"),
+            ("MMDD ↵", "간단 날짜 헤더 생성 (예: 1203 ↵)"),
+            ("00+HHMM ↵", "시간 입력 (예: 00+0930 ↵ → 09:30)"),
+            ("Ctrl+D", "오늘 날짜 헤더 /MM.DD 요일/ 삽입"),
+            ("Ctrl+I", "/  / 삽입 후 커서를 가운데로"),
+        ]),
+        ("이동 / 검색", [
+            ("Ctrl+↑ / Ctrl+↓", "이전 / 다음 날짜로 이동"),
+            ("Ctrl+F", "검색창으로 이동 (왼쪽 본문)"),
+            ("Ctrl+Alt+F", "복합 검색"),
+            ("Ctrl+클릭", "클릭한 단어를 모든 날짜에서 검색"),
+            ("캘린더 날짜 클릭", "본문의 해당 날짜로 이동"),
+            ("<파일명> 클릭", "해당 파일 열기"),
+        ]),
+        ("메모 패널 (오른쪽)", [
+            ("날짜 헤더 더블클릭", "오른쪽 날짜별 메모 열기 / 닫기"),
+            ("메모에서 우클릭 → 📊 계산표", "그 날짜의 간단 계산표 열기 (자동 저장)"),
+        ]),
+        ("계산표 수식 ('='로 시작)", [
+            ("=A1+B1*2", "사칙연산, ^ 거듭제곱, 5% 같은 퍼센트"),
+            ("=SUM(A1:A10)", "합계 · AVERAGE · MIN · MAX · COUNT · ROUND · ABS"),
+            ("=PMT(5%/12,36,-10000000)", "월 상환액 (PV · FV · PMT · NPER, 나가는 돈은 음수)"),
+            ("=NPV(10%,B2:B6)", "순현재가치"),
+            ("=IRR(B1:B6)", "내부수익률 (첫 값은 보통 음수 투자금)"),
+            ("Delete / Ctrl+C", "선택 셀 지우기 / 값 복사"),
+        ]),
+        ("파일", [
+            ("Ctrl+S / Alt+S", "저장"),
+            ("Alt+O", "파일 열기"),
+            ("F1", "이 도움말"),
+        ]),
+    ]
+
+    def _show_help(self):
+        rows = []
+        for sec, items in self.HELP_ITEMS:
+            rows.append(f'<tr><td colspan="2" style="padding:10px 0 4px 0;font-weight:700;'
+                        f'color:#1a73e8;font-size:13px;">{sec}</td></tr>')
+            for k, d in items:
+                k = k.replace('<','&lt;').replace('>','&gt;')
+                d = d.replace('<','&lt;').replace('>','&gt;')
+                rows.append(f'<tr><td style="padding:2px 16px 2px 8px;font-family:Consolas,monospace;'
+                            f'white-space:nowrap;"><b>{k}</b></td><td style="padding:2px 0;">{d}</td></tr>')
+        dlg = QDialog(self); dlg.setWindowTitle("❓ 단축키 / 사용법"); dlg.resize(620, 640)
+        lay = QVBoxLayout(dlg)
+        view = QTextBrowser(); view.setHtml(f'<table cellspacing="0">{"".join(rows)}</table>')
+        btn = QPushButton("닫기"); btn.clicked.connect(dlg.accept)
+        lay.addWidget(view); lay.addWidget(btn)
+        dlg.exec_()
+
     # ────────────────────────────────────────────────────────────
     #  날짜 삽입
     # ────────────────────────────────────────────────────────────
@@ -1704,6 +1823,9 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Alt+2"),self).activated.connect(lambda: self._emphasize(-2))
         QShortcut(QKeySequence("Ctrl+Down"), self).activated.connect(lambda: self._jump_date(1))
         QShortcut(QKeySequence("Ctrl+Up"),   self).activated.connect(lambda: self._jump_date(-1))
+        QShortcut(QKeySequence("Ctrl+]"),    self).activated.connect(lambda: self._resize_selection(1))
+        QShortcut(QKeySequence("Ctrl+["),    self).activated.connect(lambda: self._resize_selection(-1))
+        QShortcut(QKeySequence("F1"),        self).activated.connect(self._show_help)
         QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
