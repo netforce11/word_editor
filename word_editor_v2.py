@@ -1,0 +1,1440 @@
+#!/usr/bin/env python3
+"""
+Word Editor v2 — 좌(주요내용) | 우(날짜별 세부기록) 분리 구조
+저장:
+  SAVE_DIR/xxx_main.html         ← 좌측 전체
+  SAVE_DIR/xxx_detail/MM.DD_요일.html  ← 우측 날짜별
+"""
+import sys, os, re, json
+from datetime import datetime, date
+from PyQt5.QtWidgets import *
+from PyQt5.QtCore import *
+from PyQt5.QtGui import *
+
+BASE_DIR     = "/home/netforce/trading_terminal/word_editor"
+SAVE_DIR     = os.path.join(BASE_DIR, "data")
+BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
+SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
+os.makedirs(SAVE_DIR,   exist_ok=True)
+os.makedirs(BACKUP_DIR, exist_ok=True)
+
+DAYS = ["일","월","화","수","목","금","토"]
+HL_COLORS = ["#fecaca","#fed7aa","#fef08a","#bbf7d0","#bfdbfe","#c7d2fe","#e9d5ff"]
+
+STYLE = """
+QMainWindow{background:#f0f0f0}
+QTextEdit{background:#fff;border:1px solid #ddd;border-radius:8px;
+    padding:20px 28px;font-family:'Malgun Gothic';font-size:14px;color:#222;
+    selection-background-color:#bfdbfe}
+QToolBar{background:#fff;border-bottom:1px solid #e0e0e0;padding:4px 8px;spacing:3px}
+QToolButton{border:1px solid #ddd;border-radius:5px;padding:3px 7px;
+    background:transparent;color:#333;font-size:12px}
+QToolButton:hover{background:#f5f5f5}
+QComboBox{border:1px solid #ddd;border-radius:5px;padding:2px 6px;
+    background:#fff;font-size:12px;min-width:65px}
+QTreeWidget{border:none;background:#fafafa;font-size:12px}
+QTreeWidget::item{padding:4px 6px}
+QTreeWidget::item:hover{background:#e8f0fe}
+QTreeWidget::item:selected{background:#1a73e8;color:#fff}
+QCalendarWidget QToolButton{border:none;background:transparent;font-size:12px}
+QCalendarWidget QAbstractItemView{font-size:11px;selection-background-color:#1a73e8}
+QLineEdit{border:1px solid #ddd;border-radius:5px;padding:4px 8px;font-size:12px}
+QLineEdit:focus{border-color:#1a73e8}
+QPushButton{border:1px solid #1a73e8;border-radius:5px;padding:4px 12px;
+    background:transparent;color:#1a73e8;font-size:12px}
+QPushButton:hover{background:#e8f0fe}
+QPushButton#danger{border-color:#e53935;color:#e53935}
+QPushButton#danger:hover{background:#ffebee}
+QListWidget{border:none;font-size:12px;background:#fafafa}
+QListWidget::item{padding:5px 8px;border-bottom:1px solid #f0f0f0}
+QListWidget::item:hover{background:#f0f4ff}
+QListWidget::item:selected{background:#e8f0fe;color:#1a73e8}
+QSpinBox{border:1px solid #ddd;border-radius:5px;padding:2px 4px;font-size:12px;width:52px}
+QCheckBox{font-size:12px;color:#555}
+QLabel#hint{font-size:10px;color:#aaa;padding:2px 4px}
+QScrollBar:vertical{width:8px;background:#f0f0f0}
+QScrollBar::handle:vertical{background:#ccc;border-radius:4px;min-height:20px}
+QScrollBar::handle:vertical:hover{background:#aaa}
+/* 패널 레이블 */
+QLabel#panel_label{font-size:11px;font-weight:600;color:#fff;
+    background:#1a73e8;padding:4px 10px;border-radius:0;}
+QLabel#panel_label_right{font-size:11px;font-weight:600;color:#fff;
+    background:#0f9d58;padding:4px 10px;border-radius:0;}
+"""
+
+# ────────────────────────────────────────────────────────────────
+#  날짜 키 파싱 유틸
+# ────────────────────────────────────────────────────────────────
+DATE_PATTERN = re.compile(r'/(\d{2})\.(\d{2})\s+([가-힣]+요일)/')
+
+def parse_date_key(line: str):
+    """줄에서 'MM.DD 요일' 반환, 없으면 None"""
+    m = DATE_PATTERN.search(line)
+    if m:
+        return f"{m.group(1)}.{m.group(2)} {m.group(3)}"
+    return None
+
+def date_key_to_filename(key: str) -> str:
+    """'12.02 월요일' → '12.02_월요일.html'"""
+    return key.replace(' ', '_') + '.html'
+
+def filename_to_date_key(fn: str) -> str:
+    """'12.02_월요일.html' → '12.02 월요일'"""
+    return fn.replace('_', ' ').replace('.html', '')
+
+# ────────────────────────────────────────────────────────────────
+#  Syntax Highlighter
+# ────────────────────────────────────────────────────────────────
+class DateHighlighter(QSyntaxHighlighter):
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.date_fmt = QTextCharFormat()
+        self.date_fmt.setForeground(QColor("#1a73e8"))
+        self.date_fmt.setFontWeight(QFont.Bold)
+        self.sep_fmt = QTextCharFormat()
+        self.sep_fmt.setForeground(QColor("#bbb"))
+        self.sep_fmt.setFontItalic(True)
+        self.link_fmt = QTextCharFormat()
+        self.link_fmt.setForeground(QColor("#1a73e8"))
+        self.link_fmt.setFontUnderline(True)
+
+    def highlightBlock(self, text):
+        for m in re.finditer(r'/\d{2}\.\d{2}\s+[가-힣]+요일/', text):
+            self.setFormat(m.start(), m.end()-m.start(), self.date_fmt)
+        for m in re.finditer(r'/===/', text):
+            self.setFormat(m.start(), m.end()-m.start(), self.sep_fmt)
+        for m in re.finditer(r'<[^<>\n]+>', text):
+            self.setFormat(m.start(), m.end()-m.start(), self.link_fmt)
+
+# ────────────────────────────────────────────────────────────────
+#  EditorWidget  (왼쪽·오른쪽 공통)
+# ────────────────────────────────────────────────────────────────
+class EditorWidget(QTextEdit):
+    def __init__(self, parent_win, role='left'):
+        super().__init__()
+        self.win  = parent_win
+        self.role = role   # 'left' | 'right'
+
+    def keyPressEvent(self, e):
+        # 왼쪽 에디터에서만 날짜 단축키 처리
+        if self.role == 'left':
+            if e.key() == Qt.Key_Return and not e.modifiers():
+                if self.win._handle_enter(self): return
+            if e.modifiers() == Qt.ControlModifier:
+                if e.key() == Qt.Key_Down:  self.win._jump_date(1);  return
+                if e.key() == Qt.Key_Up:    self.win._jump_date(-1); return
+                if e.key() == Qt.Key_F:     self.win._focus_search(); return
+        super().keyPressEvent(e)
+
+    def insertFromMimeData(self, source):
+        if source.hasImage():
+            img = source.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                buf = QByteArray()
+                buf_io = QBuffer(buf)
+                buf_io.open(QIODevice.WriteOnly)
+                img.save(buf_io, "PNG")
+                buf_io.close()
+                b64 = bytes(buf.toBase64()).decode('ascii')
+                cursor = self.textCursor()
+                cursor.insertHtml(
+                    f'<img src="data:image/png;base64,{b64}" '
+                    f'style="max-width:100%;height:auto;" /><br/>'
+                )
+                return
+        super().insertFromMimeData(source)
+
+    def mousePressEvent(self, e):
+        super().mousePressEvent(e)
+        if e.button() != Qt.LeftButton: return
+        cursor = self.cursorForPosition(e.pos())
+        block_text = cursor.block().text()
+        pos_in_block = cursor.positionInBlock()
+        for m in re.finditer(r'<([^<>\n]+)>', block_text):
+            if m.start() <= pos_in_block <= m.end():
+                self.win._open_file_tag(m.group(1).strip())
+                return
+
+# ────────────────────────────────────────────────────────────────
+#  Detail Panel (오른쪽 — 날짜별 세부기록)
+# ────────────────────────────────────────────────────────────────
+class DetailPanel(QWidget):
+    """
+    오른쪽 패널: 현재 날짜 키에 대응하는 세부 에디터 + 헤더 표시
+    날짜 전환 시 기존 내용 자동 저장 후 새 파일 로드
+    """
+    def __init__(self, parent_win):
+        super().__init__()
+        self.win         = parent_win
+        self._cur_key    = None   # 현재 로드된 날짜 키
+        self._cur_path   = None   # 현재 파일 경로
+        self._dirty      = False
+        self._loading    = False
+        self._init_ui()
+
+    def _init_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        # ── 헤더 바 ──
+        hdr = QWidget()
+        hdr.setStyleSheet("background:#0f9d58;")
+        hdr.setFixedHeight(32)
+        hdr_lay = QHBoxLayout(hdr)
+        hdr_lay.setContentsMargins(10, 0, 10, 0)
+
+        self.lbl_date = QLabel("세부 기록")
+        self.lbl_date.setStyleSheet("color:#fff;font-weight:700;font-size:12px;")
+        self.lbl_saved = QLabel("")
+        self.lbl_saved.setStyleSheet("color:#a8f0c6;font-size:11px;")
+
+        btn_save = QPushButton("💾 저장")
+        btn_save.setFixedHeight(22)
+        btn_save.setStyleSheet(
+            "QPushButton{border:1px solid #fff;border-radius:4px;"
+            "color:#fff;background:transparent;font-size:11px;padding:0 8px;}"
+            "QPushButton:hover{background:rgba(255,255,255,0.15);}")
+        btn_save.clicked.connect(self.save_current)
+
+        btn_clear = QPushButton("✕ 비우기")
+        btn_clear.setFixedHeight(22)
+        btn_clear.setStyleSheet(btn_save.styleSheet())
+        btn_clear.clicked.connect(self._clear_editor)
+
+        hdr_lay.addWidget(self.lbl_date)
+        hdr_lay.addStretch()
+        hdr_lay.addWidget(self.lbl_saved)
+        hdr_lay.addSpacing(8)
+        hdr_lay.addWidget(btn_save)
+        hdr_lay.addWidget(btn_clear)
+        lay.addWidget(hdr)
+
+        # ── 에디터 ──
+        self.editor = EditorWidget(self.win, role='right')
+        self.editor.setAcceptRichText(True)
+        self.editor.document().setDefaultFont(QFont("맑은 고딕", 12))
+        self.editor.setPlaceholderText(
+            "← 왼쪽에서 날짜 섹션으로 이동하면\n"
+            "   해당 날짜의 세부 기록이 여기에 로드됩니다.\n\n"
+            "   날짜가 선택되지 않은 상태에서도\n"
+            "   자유롭게 메모할 수 있습니다.")
+        self.editor.textChanged.connect(self._on_text_changed)
+        lay.addWidget(self.editor)
+
+    # ── 외부 호출 ─────────────────────────────────────────────
+    def switch_to(self, date_key: str, detail_dir: str):
+        """
+        날짜 키가 바뀔 때 호출.
+        1) 현재 내용 자동 저장
+        2) 새 날짜 파일 로드
+        """
+        if date_key == self._cur_key:
+            return
+        # 현재 저장
+        self.save_current(silent=True)
+        # 새 파일 로드
+        self._cur_key = date_key
+        fn = date_key_to_filename(date_key)
+        self._cur_path = os.path.join(detail_dir, fn) if detail_dir else None
+        self._load_file()
+        self.lbl_date.setText(f"📝  {date_key}  세부 기록")
+        self.lbl_saved.setText("")
+
+    def save_current(self, silent=False):
+        if self._cur_path is None or self._loading:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._cur_path), exist_ok=True)
+            with open(self._cur_path, 'w', encoding='utf-8') as f:
+                f.write(self.editor.toHtml())
+            self._dirty = False
+            if not silent:
+                self.lbl_saved.setText("저장됨 ✓")
+                QTimer.singleShot(2500, lambda: self.lbl_saved.setText(""))
+        except Exception as ex:
+            if not silent:
+                QMessageBox.critical(self.win, "저장 오류", str(ex))
+
+    def get_editor(self):
+        return self.editor
+
+    def current_key(self):
+        return self._cur_key
+
+    # ── 내부 ──────────────────────────────────────────────────
+    def _load_file(self):
+        self._loading = True
+        if self._cur_path and os.path.exists(self._cur_path):
+            try:
+                with open(self._cur_path, 'r', encoding='utf-8') as f:
+                    self.editor.setHtml(f.read())
+            except:
+                self.editor.clear()
+        else:
+            self.editor.clear()
+        self._dirty   = False
+        self._loading = False
+
+    def _on_text_changed(self):
+        if not self._loading:
+            self._dirty = True
+
+    def _clear_editor(self):
+        ans = QMessageBox.question(
+            self.win, "비우기 확인",
+            "현재 세부 기록을 비우시겠습니까?\n(저장된 파일에는 아직 반영되지 않습니다)",
+            QMessageBox.Yes | QMessageBox.No)
+        if ans == QMessageBox.Yes:
+            self.editor.clear()
+
+# ────────────────────────────────────────────────────────────────
+#  Snippet Dialog
+# ────────────────────────────────────────────────────────────────
+class SnippetDialog(QDialog):
+    def __init__(self, parent, snippets):
+        super().__init__(parent)
+        self.setWindowTitle("스니펫 관리")
+        self.setMinimumSize(480, 400)
+        self.snippets = list(snippets)
+        self._init_ui()
+
+    def _init_ui(self):
+        lay = QVBoxLayout(self)
+        self.lst = QListWidget()
+        self._refresh_list()
+        lay.addWidget(self.lst)
+        form_box = QGroupBox("새 스니펫 추가")
+        fl = QFormLayout(form_box)
+        self.inp_trigger = QLineEdit(); self.inp_trigger.setPlaceholderText("트리거 (예: ;hi)")
+        self.inp_desc    = QLineEdit(); self.inp_desc.setPlaceholderText("설명")
+        self.inp_text    = QTextEdit(); self.inp_text.setMaximumHeight(80)
+        self.inp_text.setPlaceholderText("삽입될 텍스트")
+        fl.addRow("트리거:", self.inp_trigger)
+        fl.addRow("설명:", self.inp_desc)
+        fl.addRow("내용:", self.inp_text)
+        lay.addWidget(form_box)
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton("추가"); add_btn.clicked.connect(self._add)
+        del_btn = QPushButton("선택 삭제"); del_btn.setObjectName("danger"); del_btn.clicked.connect(self._delete)
+        ok_btn  = QPushButton("확인"); ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(add_btn); btn_row.addWidget(del_btn); btn_row.addStretch(); btn_row.addWidget(ok_btn)
+        lay.addLayout(btn_row)
+
+    def _refresh_list(self):
+        self.lst.clear()
+        for s in self.snippets:
+            self.lst.addItem(f"[{s['trigger']}]  {s['desc']}  →  {s['text'][:30]}")
+
+    def _add(self):
+        t = self.inp_trigger.text().strip()
+        d = self.inp_desc.text().strip()
+        tx = self.inp_text.toPlainText()
+        if not t or not tx:
+            QMessageBox.warning(self, "오류", "트리거와 내용은 필수입니다."); return
+        self.snippets.append({"trigger": t, "desc": d, "text": tx})
+        self._refresh_list()
+        self.inp_trigger.clear(); self.inp_desc.clear(); self.inp_text.clear()
+
+    def _delete(self):
+        row = self.lst.currentRow()
+        if row >= 0:
+            self.snippets.pop(row); self._refresh_list()
+
+    def get_snippets(self):
+        return self.snippets
+
+# ────────────────────────────────────────────────────────────────
+#  Compound Search Dialog
+# ────────────────────────────────────────────────────────────────
+class CompoundSearchDialog(QDialog):
+    def __init__(self, parent, get_text_fn, parse_dates_fn, scroll_to_fn):
+        super().__init__(parent)
+        self.get_text    = get_text_fn
+        self.parse_dates = parse_dates_fn
+        self.scroll_to   = scroll_to_fn
+        self.setWindowTitle("🔍 복합 검색")
+        self.setMinimumSize(720, 500)
+        self.resize(800, 560)
+        self._all_keys = []
+        self._results  = []
+        self._init_ui()
+        self._refresh_date_combos()
+
+    def _init_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 12)
+        root.setSpacing(10)
+        cond_box = QGroupBox("검색 조건")
+        cond_box.setStyleSheet("QGroupBox{font-weight:600;font-size:12px;}")
+        fl = QFormLayout(cond_box)
+        fl.setSpacing(8)
+        date_row = QHBoxLayout()
+        self.cmb_from = QComboBox(); self.cmb_from.setMinimumWidth(160)
+        self.cmb_to   = QComboBox(); self.cmb_to.setMinimumWidth(160)
+        self.chk_all_dates = QCheckBox("전체 날짜")
+        self.chk_all_dates.stateChanged.connect(self._toggle_date_range)
+        date_row.addWidget(self.cmb_from); date_row.addWidget(QLabel("~"))
+        date_row.addWidget(self.cmb_to); date_row.addSpacing(12)
+        date_row.addWidget(self.chk_all_dates); date_row.addStretch()
+        date_w = QWidget(); date_w.setLayout(date_row)
+        fl.addRow("날짜 범위:", date_w)
+        kw_row = QHBoxLayout()
+        self.inp_keyword = QLineEdit()
+        self.inp_keyword.setPlaceholderText("검색어 (쉼표로 AND 검색)")
+        self.inp_keyword.returnPressed.connect(self._run_search)
+        self.chk_case = QCheckBox("대소문자 구분")
+        kw_row.addWidget(self.inp_keyword); kw_row.addSpacing(8)
+        kw_row.addWidget(self.chk_case); kw_row.addStretch()
+        kw_w = QWidget(); kw_w.setLayout(kw_row)
+        fl.addRow("검색어:", kw_w)
+        root.addWidget(cond_box)
+        btn_row = QHBoxLayout()
+        btn_search = QPushButton("🔍 검색")
+        btn_search.setFixedHeight(32)
+        btn_search.setStyleSheet(
+            "QPushButton{background:#1a73e8;color:#fff;border:none;border-radius:6px;"
+            "font-size:13px;padding:0 20px;}QPushButton:hover{background:#1558b0;}")
+        btn_search.clicked.connect(self._run_search)
+        self.lbl_count = QLabel("")
+        self.lbl_count.setStyleSheet("font-size:12px;color:#555;")
+        btn_row.addWidget(btn_search); btn_row.addSpacing(12)
+        btn_row.addWidget(self.lbl_count); btn_row.addStretch()
+        root.addLayout(btn_row)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["날짜","줄번호","내용 미리보기","매칭 키워드"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setStyleSheet(
+            "QTableWidget{border:1px solid #ddd;border-radius:6px;font-size:12px;}"
+            "QTableWidget::item{padding:6px 8px;}"
+            "QTableWidget::item:selected{background:#e8f0fe;color:#1a73e8;}"
+            "QHeaderView::section{background:#f5f5f5;border:none;border-bottom:1px solid #ddd;"
+            "padding:6px 8px;font-weight:600;font-size:12px;}")
+        self.table.itemDoubleClicked.connect(self._jump_to_result)
+        root.addWidget(self.table)
+        bottom_row = QHBoxLayout()
+        btn_jump = QPushButton("→ 본문으로 이동"); btn_jump.clicked.connect(self._jump_to_selected)
+        btn_close = QPushButton("닫기"); btn_close.clicked.connect(self.close)
+        hint = QLabel("더블클릭으로 해당 위치로 이동합니다.")
+        hint.setStyleSheet("font-size:10px;color:#aaa;")
+        bottom_row.addWidget(hint); bottom_row.addStretch()
+        bottom_row.addWidget(btn_jump); bottom_row.addWidget(btn_close)
+        root.addLayout(bottom_row)
+
+    def _refresh_date_combos(self):
+        dates = self.parse_dates(self.get_text())
+        self._all_keys = sorted(dates.keys(), key=lambda d: (
+            int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
+        ))
+        self.cmb_from.clear(); self.cmb_to.clear()
+        self.cmb_from.addItems(self._all_keys)
+        self.cmb_to.addItems(self._all_keys)
+        if self._all_keys:
+            self.cmb_from.setCurrentIndex(0)
+            self.cmb_to.setCurrentIndex(len(self._all_keys)-1)
+
+    def _toggle_date_range(self, state):
+        enabled = not bool(state)
+        self.cmb_from.setEnabled(enabled); self.cmb_to.setEnabled(enabled)
+
+    def _run_search(self):
+        keyword = self.inp_keyword.text().strip()
+        if not keyword:
+            QMessageBox.warning(self, "검색어 없음", "검색어를 입력해 주세요."); return
+        text  = self.get_text()
+        dates = self.parse_dates(text)
+        case  = self.chk_case.isChecked()
+        if self.chk_all_dates.isChecked() or not self._all_keys:
+            selected_keys = set(self._all_keys)
+        else:
+            from_key = self.cmb_from.currentText()
+            to_key   = self.cmb_to.currentText()
+            fi = self._all_keys.index(from_key) if from_key in self._all_keys else 0
+            ti = self._all_keys.index(to_key)   if to_key   in self._all_keys else len(self._all_keys)-1
+            if fi > ti: fi, ti = ti, fi
+            selected_keys = set(self._all_keys[fi:ti+1])
+        keywords = [k.strip() for k in keyword.split(',') if k.strip()]
+        lines = text.split('\n')
+        section_lines = {}
+        cur_key = None
+        for ln, line in enumerate(lines, start=1):
+            m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
+            if m: cur_key = m.group(1).strip()
+            elif line.strip() == '/===/': cur_key = None
+            elif cur_key and cur_key in selected_keys and line.strip():
+                section_lines.setdefault(cur_key, []).append((ln, line))
+        self._results = []
+        for dk in self._all_keys:
+            if dk not in selected_keys: continue
+            for ln, line_text in section_lines.get(dk, []):
+                check = line_text if case else line_text.lower()
+                matched = []
+                all_match = True
+                for kw in keywords:
+                    kw_c = kw if case else kw.lower()
+                    if kw_c in check: matched.append(kw)
+                    else: all_match = False; break
+                if all_match:
+                    char_pos = sum(len(l)+1 for l in lines[:ln-1])
+                    self._results.append((dk, ln, line_text.strip()[:80], ', '.join(matched), char_pos))
+        self._populate_table()
+
+    def _populate_table(self):
+        self.table.setRowCount(0)
+        count = len(self._results)
+        self.lbl_count.setText(f"총 <b>{count}</b>건" if count else "결과 없음")
+        for i, (dk, ln, preview, matched_kw, char_pos) in enumerate(self._results):
+            self.table.insertRow(i)
+            di = QTableWidgetItem(dk); di.setForeground(QColor("#1a73e8"))
+            f = di.font(); f.setBold(True); di.setFont(f)
+            li = QTableWidgetItem(str(ln)); li.setTextAlignment(Qt.AlignCenter)
+            pi = QTableWidgetItem(preview); pi.setData(Qt.UserRole, char_pos)
+            ki = QTableWidgetItem(matched_kw); ki.setForeground(QColor("#e53935"))
+            di.setData(Qt.UserRole, char_pos)
+            self.table.setItem(i,0,di); self.table.setItem(i,1,li)
+            self.table.setItem(i,2,pi); self.table.setItem(i,3,ki)
+
+    def _jump_to_result(self, item):
+        pos = item.data(Qt.UserRole)
+        if pos is not None: self.scroll_to(pos)
+
+    def _jump_to_selected(self):
+        row = self.table.currentRow()
+        item = self.table.item(row, 0)
+        if item: self._jump_to_result(item)
+        else: QMessageBox.information(self, "선택 없음", "행을 선택해 주세요.")
+
+# ────────────────────────────────────────────────────────────────
+#  Main Window
+# ────────────────────────────────────────────────────────────────
+class Editor(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.alt_base    = 24
+        self.auto_save   = False
+        self._sort_order = 'asc'
+        self._building   = False
+        self.snippets    = self._load_snippets()
+        self.current_file = None          # 왼쪽 메인 파일 경로
+        self._detail_dir  = None          # 세부 파일 폴더
+        self._cur_date_key = None         # 현재 감지된 날짜 키
+        self._cursor_track_timer = QTimer()
+        self._cursor_track_timer.setSingleShot(True)
+        self._cursor_track_timer.setInterval(300)
+        self._cursor_track_timer.timeout.connect(self._detect_active_date)
+        self.setWindowTitle("문서 편집기 v2 — 좌우 분리")
+        self.resize(1500, 860)
+        self._init_ui()
+        self._init_shortcuts()
+        self._init_autosave()
+
+    # ────────────────────────────────────────────────────────────
+    #  UI 초기화
+    # ────────────────────────────────────────────────────────────
+    def _init_ui(self):
+        self.setStyleSheet(STYLE)
+
+        # ── 툴바 ────────────────────────────────────────────────
+        tb = QToolBar(); tb.setMovable(False); self.addToolBar(tb)
+
+        def tbtn(text, slot, tip=""):
+            b = QToolButton(); b.setText(text); b.setToolTip(tip)
+            b.clicked.connect(slot); tb.addWidget(b); return b
+
+        # 패널 토글
+        self.btn_toggle_side = QToolButton()
+        self.btn_toggle_side.setText("◀ 사이드")
+        self.btn_toggle_side.clicked.connect(self._toggle_side_panel)
+        tb.addWidget(self.btn_toggle_side)
+        tb.addSeparator()
+
+        tbtn("B",  lambda: self._fmt("Bold"),      "굵게").setFont(QFont("",11,QFont.Bold))
+        tbtn("I",  lambda: self._fmt("Italic"),    "기울임").setFont(QFont("",11,-1,True))
+        tbtn("U",  lambda: self._fmt("Underline"), "밑줄")
+        tbtn("S",  lambda: self._fmt("Strike"),    "취소선")
+        tb.addSeparator()
+        tbtn("≡L", lambda: self._fmt("AlignLeft"))
+        tbtn("≡C", lambda: self._fmt("AlignCenter"))
+        tbtn("≡R", lambda: self._fmt("AlignRight"))
+        tb.addSeparator()
+        tbtn("•",  lambda: self._insert_list(False), "글머리")
+        tbtn("1.", lambda: self._insert_list(True),  "번호목록")
+        tbtn("→",  lambda: self._indent(True),  "들여쓰기")
+        tbtn("←",  lambda: self._indent(False), "내어쓰기")
+        tb.addSeparator()
+
+        self.font_combo = QComboBox()
+        self.font_combo.addItems(["맑은 고딕","나눔고딕","굴림","돋움","Arial","Courier New"])
+        self.font_combo.currentTextChanged.connect(self._change_font)
+        tb.addWidget(self.font_combo)
+
+        self.size_combo = QComboBox()
+        self.size_combo.addItems([str(s) for s in [8,9,10,11,12,13,14,16,18,20,22,24,28,32,36,48]])
+        self.size_combo.setCurrentText("12")
+        self.size_combo.currentTextChanged.connect(self._change_size)
+        tb.addWidget(self.size_combo)
+        tb.addSeparator()
+
+        tbtn("↩", lambda: self._cur_editor().undo())
+        tbtn("↪", lambda: self._cur_editor().redo())
+        tb.addSeparator()
+        tbtn("📅날짜",             self._insert_date)
+        tbtn("💾저장\nAlt+S",      self._save_current)
+        tbtn("💾새로저장\nCtrl+S", self._save_new)
+        tbtn("📂불러오기\nAlt+O",  self._load_files)
+        tbtn("🔄백업복구",          self._restore_backup)
+        tbtn("📄워드열기",          self._load_docx)
+        tbtn("✂️스니펫",           self._open_snippets)
+        tbtn("🔄찾아바꾸기",       self._find_replace)
+        tb.addSeparator()
+        tbtn("H1", lambda: self._apply_heading(1))
+        tbtn("H2", lambda: self._apply_heading(2))
+        tbtn("H3", lambda: self._apply_heading(3))
+        tbtn("📤범위추출",             self._extract_range)
+        tbtn("🔍복합검색\nCtrl+Alt+F", self._compound_search)
+        tb.addSeparator()
+
+        self.chk_auto = QCheckBox("자동저장")
+        self.chk_auto.stateChanged.connect(lambda s: setattr(self,'auto_save',bool(s)))
+        tb.addWidget(self.chk_auto)
+        tb.addSeparator()
+        tb.addWidget(QLabel("Alt기준:"))
+        self.spin_alt = QSpinBox(); self.spin_alt.setRange(10,60); self.spin_alt.setValue(24)
+        self.spin_alt.valueChanged.connect(lambda v: setattr(self,'alt_base',v))
+        tb.addWidget(self.spin_alt)
+
+        hint = QLabel("  좌=주요내용  우=세부기록(날짜 자동연동) | Alt+1~9:크기 | Ctrl+1~7:하이라이트 | 0+MMDD↵ 날짜헤더")
+        hint.setObjectName("hint"); tb.addWidget(hint)
+
+        # ── 왼쪽 사이드바 ────────────────────────────────────────
+        self.side_panel = QWidget()
+        self.side_panel.setFixedWidth(240)
+        self.side_panel.setStyleSheet("background:#fafafa;border-right:1px solid #e0e0e0;")
+        sp_lay = QVBoxLayout(self.side_panel)
+        sp_lay.setContentsMargins(6,6,6,6); sp_lay.setSpacing(8)
+
+        cal_lbl = QLabel("📅 캘린더"); cal_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
+        sp_lay.addWidget(cal_lbl)
+        self.calendar = QCalendarWidget()
+        self.calendar.setGridVisible(False)
+        self.calendar.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
+        self.calendar.clicked.connect(self._cal_clicked)
+        self.calendar.setMaximumHeight(190)
+        sp_lay.addWidget(self.calendar)
+
+        sep1 = QFrame(); sep1.setFrameShape(QFrame.HLine); sep1.setStyleSheet("color:#e0e0e0;")
+        sp_lay.addWidget(sep1)
+
+        srch_lbl = QLabel("🔍 검색"); srch_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
+        sp_lay.addWidget(srch_lbl)
+        srch_row = QHBoxLayout()
+        self.search_inp = QLineEdit(); self.search_inp.setPlaceholderText("검색어...")
+        self.search_inp.returnPressed.connect(self._do_search)
+        srch_btn = QPushButton("검색"); srch_btn.clicked.connect(self._do_search); srch_btn.setFixedWidth(46)
+        srch_row.addWidget(self.search_inp); srch_row.addWidget(srch_btn)
+        srch_w = QWidget(); srch_w.setLayout(srch_row)
+        sp_lay.addWidget(srch_w)
+        self.search_count = QLabel(""); self.search_count.setObjectName("hint")
+        sp_lay.addWidget(self.search_count)
+        self.search_list = QListWidget(); self.search_list.itemClicked.connect(self._search_jump)
+        self.search_list.setMaximumHeight(120)
+        sp_lay.addWidget(self.search_list)
+
+        sep2 = QFrame(); sep2.setFrameShape(QFrame.HLine); sep2.setStyleSheet("color:#e0e0e0;")
+        sp_lay.addWidget(sep2)
+
+        date_lbl = QLabel("📋 날짜 목록"); date_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
+        sp_lay.addWidget(date_lbl)
+        sort_asc  = QPushButton("오름차순"); sort_asc.setFixedHeight(24); sort_asc.clicked.connect(lambda: self._sort_tree('asc'))
+        sort_desc = QPushButton("내림차순"); sort_desc.setFixedHeight(24); sort_desc.clicked.connect(lambda: self._sort_tree('desc'))
+        sr = QHBoxLayout(); sr.addWidget(sort_asc); sr.addWidget(sort_desc); sr.setContentsMargins(0,0,0,0)
+        srw = QWidget(); srw.setLayout(sr); sp_lay.addWidget(srw)
+        self.tree = QTreeWidget(); self.tree.setHeaderHidden(True); self.tree.setAlternatingRowColors(True)
+        self.tree.itemClicked.connect(self._tree_clicked)
+        sp_lay.addWidget(self.tree)
+
+        # 사이드바 애니메이션
+        self._side_visible = True
+        self._side_anim = QPropertyAnimation(self.side_panel, b"maximumWidth")
+        self._side_anim.setDuration(220)
+        self._side_anim.setEasingCurve(QEasingCurve.InOutQuad)
+
+        # ── 왼쪽 에디터 (주요내용) ────────────────────────────────
+        left_container = QWidget()
+        left_lay = QVBoxLayout(left_container)
+        left_lay.setContentsMargins(0,0,0,0); left_lay.setSpacing(0)
+
+        left_hdr = QWidget(); left_hdr.setStyleSheet("background:#1a73e8;")
+        left_hdr.setFixedHeight(32)
+        left_hdr_lay = QHBoxLayout(left_hdr)
+        left_hdr_lay.setContentsMargins(10,0,10,0)
+        left_title = QLabel("📋  주요 내용")
+        left_title.setStyleSheet("color:#fff;font-weight:700;font-size:12px;")
+        self.lbl_left_date = QLabel("")
+        self.lbl_left_date.setStyleSheet("color:#a8d4f5;font-size:11px;")
+        left_hdr_lay.addWidget(left_title)
+        left_hdr_lay.addStretch()
+        left_hdr_lay.addWidget(self.lbl_left_date)
+        left_lay.addWidget(left_hdr)
+
+        self.editor = EditorWidget(self, role='left')
+        self.editor.setAcceptRichText(True)
+        self.editor.document().setDefaultFont(QFont("맑은 고딕", 12))
+        DateHighlighter(self.editor.document())
+        self.editor.cursorPositionChanged.connect(self._on_left_cursor_changed)
+        self.editor.textChanged.connect(self._on_text_changed)
+        left_lay.addWidget(self.editor)
+
+        # ── 오른쪽 패널 (세부기록) ───────────────────────────────
+        self.detail_panel = DetailPanel(self)
+
+        # ── 중앙 에디터 스플리터 (좌|우) ────────────────────────
+        self._editor_splitter = QSplitter(Qt.Horizontal)
+        self._editor_splitter.addWidget(left_container)
+        self._editor_splitter.addWidget(self.detail_panel)
+        self._editor_splitter.setStretchFactor(0, 1)
+        self._editor_splitter.setStretchFactor(1, 1)
+        self._editor_splitter.setSizes([700, 700])
+        self._editor_splitter.setHandleWidth(5)
+        self._editor_splitter.setStyleSheet(
+            "QSplitter::handle{background:#e0e0e0;}"
+            "QSplitter::handle:hover{background:#1a73e8;}")
+
+        # ── 최상위 레이아웃: 사이드바 | 에디터 스플리터 ──────────
+        self._main_splitter = QSplitter(Qt.Horizontal)
+        self._main_splitter.addWidget(self.side_panel)
+        self._main_splitter.addWidget(self._editor_splitter)
+        self._main_splitter.setStretchFactor(0, 0)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setHandleWidth(1)
+        self._main_splitter.setStyleSheet("QSplitter::handle{background:#e0e0e0;}")
+        self.setCentralWidget(self._main_splitter)
+
+        self.statusBar().showMessage("준비됨", 2000)
+
+    # ────────────────────────────────────────────────────────────
+    #  사이드바 토글
+    # ────────────────────────────────────────────────────────────
+    def _toggle_side_panel(self):
+        self._side_anim.stop()
+        try: self._side_anim.finished.disconnect()
+        except: pass
+        if self._side_visible:
+            self._side_anim.setStartValue(self.side_panel.width())
+            self._side_anim.setEndValue(0)
+            self._side_anim.finished.connect(lambda: self.side_panel.hide())
+            self.btn_toggle_side.setText("▶ 사이드")
+        else:
+            self.side_panel.show()
+            self.side_panel.setMaximumWidth(0)
+            self._side_anim.setStartValue(0)
+            self._side_anim.setEndValue(240)
+            self.btn_toggle_side.setText("◀ 사이드")
+        self._side_visible = not self._side_visible
+        self._side_anim.start()
+
+    # ────────────────────────────────────────────────────────────
+    #  날짜 자동 감지 → 오른쪽 패널 연동
+    # ────────────────────────────────────────────────────────────
+    def _on_left_cursor_changed(self):
+        """왼쪽 에디터 커서 이동 시 → 디바운스 후 날짜 감지"""
+        fmt = self.editor.textCursor().charFormat()
+        sz = fmt.fontPointSize()
+        if sz > 0:
+            self.size_combo.blockSignals(True)
+            self.size_combo.setCurrentText(str(int(sz)))
+            self.size_combo.blockSignals(False)
+        self._cursor_track_timer.start()
+
+    def _detect_active_date(self):
+        """커서 위치 기준으로 현재 활성 날짜 섹션 감지"""
+        cursor  = self.editor.textCursor()
+        cur_pos = cursor.position()
+        text    = self.editor.toPlainText()
+        lines   = text.split('\n')
+
+        active_key = None
+        char_count = 0
+        for line in lines:
+            if char_count > cur_pos:
+                break
+            m = parse_date_key(line)
+            if m:
+                active_key = m
+            elif line.strip() == '/===/':
+                active_key = None
+            char_count += len(line) + 1
+
+        if active_key and active_key != self._cur_date_key:
+            self._cur_date_key = active_key
+            self.lbl_left_date.setText(f"현재: {active_key}")
+            # 오른쪽 패널에 세부기록 로드
+            if self._detail_dir:
+                self.detail_panel.switch_to(active_key, self._detail_dir)
+        elif not active_key:
+            self.lbl_left_date.setText("")
+
+    # ────────────────────────────────────────────────────────────
+    #  현재 에디터 반환 (포커스 기준)
+    # ────────────────────────────────────────────────────────────
+    def _cur_editor(self):
+        """포커스된 에디터 반환 (왼쪽 or 오른쪽)"""
+        if self.detail_panel.editor.hasFocus():
+            return self.detail_panel.editor
+        return self.editor
+
+    # ────────────────────────────────────────────────────────────
+    #  Snippets
+    # ────────────────────────────────────────────────────────────
+    def _load_snippets(self):
+        if os.path.exists(SNIPPET_FILE):
+            try:
+                with open(SNIPPET_FILE, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except: pass
+        return []
+
+    def _save_snippets(self):
+        with open(SNIPPET_FILE, 'w', encoding='utf-8') as f:
+            json.dump(self.snippets, f, ensure_ascii=False, indent=2)
+
+    # ────────────────────────────────────────────────────────────
+    #  Enter handler
+    # ────────────────────────────────────────────────────────────
+    def _handle_enter(self, ed: EditorWidget):
+        c = ed.textCursor()
+        before = c.block().text()[:c.positionInBlock()]
+
+        # 00+HHMM → HH:MM
+        m = re.search(r'00\+(\d{2})(\d{2})$', before)
+        if m:
+            self._replace_trigger(ed, c, 7, m.group(1)+':'+m.group(2)); return True
+
+        # 0+MMDD → 날짜 헤더 블록
+        m = re.search(r'0\+(\d{2})(\d{2})$', before)
+        if m:
+            mo, dy = m.group(1), m.group(2)
+            try:
+                d = date(date.today().year, int(mo), int(dy))
+                dow = d.isoweekday() % 7
+                header = f'/{mo}.{dy} {DAYS[dow]}요일/'
+                start = c.position()-6
+                c.setPosition(start, QTextCursor.MoveAnchor)
+                c.setPosition(start+6, QTextCursor.KeepAnchor)
+                hfmt = QTextCharFormat(); hfmt.setFontPointSize(self.alt_base); hfmt.setFontWeight(QFont.Bold)
+                nfmt = QTextCharFormat(); nfmt.setFontPointSize(12); nfmt.setFontWeight(QFont.Normal)
+                c.insertText(header, hfmt)
+                c.insertText('\n\n\n', nfmt)
+                body_pos = c.position()
+                c.insertText('\n\n/===/', nfmt)
+                c.insertText('\n', nfmt)
+                c.setPosition(body_pos)
+                ed.setTextCursor(c); return True
+            except: pass
+
+        # MMDD → 날짜 헤더 (간단)
+        m = re.search(r'(\d{4})$', before)
+        if m:
+            raw = m.group(1); mo2, dy2 = raw[:2], raw[2:]
+            try:
+                d2 = date(date.today().year, int(mo2), int(dy2))
+                dow2 = d2.isoweekday() % 7
+                header2 = f'/{mo2}.{dy2} {DAYS[dow2]}요일/'
+                nfmt = QTextCharFormat(); nfmt.setFontPointSize(12)
+                start2 = c.position()-4
+                c.setPosition(start2, QTextCursor.MoveAnchor)
+                c.setPosition(start2+4, QTextCursor.KeepAnchor)
+                c.insertText(header2+'\n\n\n\n\n/===/', nfmt)
+                c.insertText('\n', nfmt)
+                ed.setTextCursor(c); return True
+            except: pass
+
+        # Snippet
+        for s in self.snippets:
+            trig = s['trigger']
+            if before.endswith(trig):
+                start = c.position()-len(trig)
+                c.setPosition(start, QTextCursor.MoveAnchor)
+                c.setPosition(start+len(trig), QTextCursor.KeepAnchor)
+                c.insertText(s['text'])
+                ed.setTextCursor(c); return True
+
+        return False
+
+    def _replace_trigger(self, ed, c, length, replacement):
+        start = c.position()-length
+        c.setPosition(start, QTextCursor.MoveAnchor)
+        c.setPosition(start+length, QTextCursor.KeepAnchor)
+        c.insertText(replacement)
+        ed.setTextCursor(c)
+
+    # ────────────────────────────────────────────────────────────
+    #  서식
+    # ────────────────────────────────────────────────────────────
+    def _fmt(self, cmd):
+        c = self._cur_editor().textCursor()
+        fmt = c.charFormat()
+        if cmd == "Bold":
+            fmt.setFontWeight(QFont.Normal if fmt.fontWeight()==QFont.Bold else QFont.Bold)
+        elif cmd == "Italic":    fmt.setFontItalic(not fmt.fontItalic())
+        elif cmd == "Underline": fmt.setFontUnderline(not fmt.fontUnderline())
+        elif cmd == "Strike":    fmt.setFontStrikeOut(not fmt.fontStrikeOut())
+        elif cmd in ("AlignLeft","AlignCenter","AlignRight"):
+            align = {"AlignLeft":Qt.AlignLeft,"AlignCenter":Qt.AlignCenter,"AlignRight":Qt.AlignRight}[cmd]
+            bf = c.blockFormat(); bf.setAlignment(align); c.setBlockFormat(bf)
+            self._cur_editor().setTextCursor(c); return
+        c.mergeCharFormat(fmt); self._cur_editor().setTextCursor(c)
+
+    def _change_font(self, name):
+        c = self._cur_editor().textCursor(); fmt = c.charFormat()
+        fmt.setFontFamily(name); c.mergeCharFormat(fmt)
+
+    def _change_size(self, val):
+        try:
+            c = self._cur_editor().textCursor(); fmt = c.charFormat()
+            fmt.setFontPointSize(float(val)); c.mergeCharFormat(fmt)
+        except: pass
+
+    def _insert_list(self, ordered):
+        c = self._cur_editor().textCursor()
+        lf = QTextListFormat()
+        lf.setStyle(QTextListFormat.ListDecimal if ordered else QTextListFormat.ListDisc)
+        c.insertList(lf)
+
+    def _indent(self, increase):
+        c = self._cur_editor().textCursor()
+        bf = c.blockFormat()
+        margin = bf.leftMargin()+(20 if increase else -20)
+        bf.setLeftMargin(max(0, margin)); c.setBlockFormat(bf)
+
+    def _apply_highlight(self, idx):
+        color = QColor(HL_COLORS[idx])
+        c = self._cur_editor().textCursor()
+        c.select(QTextCursor.BlockUnderCursor)
+        bf = QTextBlockFormat()
+        cur_bg = c.blockFormat().background().color()
+        bf.setBackground(QColor(Qt.transparent) if cur_bg == color else color)
+        c.setBlockFormat(bf)
+
+    def _apply_line_size(self, n):
+        sz = float(max(8, self.alt_base-(n-1)))
+        c = self._cur_editor().textCursor()
+        c.select(QTextCursor.BlockUnderCursor)
+        fmt = c.charFormat(); fmt.setFontPointSize(sz); c.mergeCharFormat(fmt)
+
+    def _apply_heading(self, level):
+        sizes = {1:24, 2:20, 3:16}
+        c = self._cur_editor().textCursor()
+        c.select(QTextCursor.BlockUnderCursor)
+        fmt = QTextCharFormat()
+        fmt.setFontPointSize(float(sizes[level])); fmt.setFontWeight(QFont.Bold)
+        c.mergeCharFormat(fmt)
+
+    def _emphasize(self, delta):
+        c = self._cur_editor().textCursor()
+        c.select(QTextCursor.BlockUnderCursor)
+        fmt = c.charFormat()
+        cur = fmt.fontPointSize() or 14
+        fmt.setFontPointSize(max(8, cur+delta))
+        if delta > 0: fmt.setFontWeight(QFont.Bold)
+        c.mergeCharFormat(fmt)
+
+    # ────────────────────────────────────────────────────────────
+    #  날짜 삽입
+    # ────────────────────────────────────────────────────────────
+    def _insert_date(self):
+        now = datetime.now()
+        dow = now.isoweekday() % 7
+        header = f'/{now.strftime("%m")}.{now.strftime("%d")} {DAYS[dow]}요일/'
+        c = self.editor.textCursor()
+        hfmt = QTextCharFormat(); hfmt.setFontPointSize(self.alt_base); hfmt.setFontWeight(QFont.Bold)
+        nfmt = QTextCharFormat(); nfmt.setFontPointSize(12); nfmt.setFontWeight(QFont.Normal)
+        c.insertText('\n', nfmt)
+        c.insertText(header, hfmt)
+        c.insertText('\n', nfmt)
+        body_pos = c.position()
+        c.insertText('\n\n\n\n/===/', nfmt)
+        c.insertText('\n', nfmt)
+        c.setPosition(body_pos)
+        self.editor.setTextCursor(c)
+
+    # ────────────────────────────────────────────────────────────
+    #  저장 / 불러오기
+    # ────────────────────────────────────────────────────────────
+    def _make_detail_dir(self, main_path: str) -> str:
+        """main_path 기반으로 _detail 디렉토리 경로 반환 (생성 포함)"""
+        base = os.path.splitext(os.path.basename(main_path))[0]
+        d = os.path.join(SAVE_DIR, f"{base}_detail")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _next_filename(self):
+        files = [f for f in os.listdir(SAVE_DIR) if re.match(r'^\d+_main\.html$', f)]
+        nums  = {int(re.match(r'^(\d+)', f).group(1)) for f in files}
+        # 기존 번호 방식도 포함
+        files2 = [f for f in os.listdir(SAVE_DIR) if re.match(r'^\d+\.html$', f)]
+        nums  |= {int(re.match(r'^(\d+)', f).group(1)) for f in files2}
+        n = 1
+        while n in nums: n += 1
+        return os.path.join(SAVE_DIR, f'{n:03d}_main.html')
+
+    def _write_main(self, path):
+        """왼쪽 에디터 → 파일 저장, detail_dir 갱신"""
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(self.editor.toHtml())
+        self.current_file = path
+        self._detail_dir  = self._make_detail_dir(path)
+        self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
+        self.statusBar().showMessage(f"저장됨: {os.path.basename(path)}", 3000)
+
+    def _save_current(self):
+        if self.current_file and os.path.exists(self.current_file):
+            self._write_main(self.current_file)
+            # 오른쪽 현재 세부도 저장
+            self.detail_panel.save_current(silent=True)
+        else:
+            self._save_new()
+
+    def _save_new(self):
+        if self.current_file:
+            default_name = os.path.splitext(os.path.basename(self.current_file))[0]
+            default_name = default_name.replace('_main','')
+        else:
+            default_name = os.path.splitext(os.path.basename(self._next_filename()))[0]
+            default_name = default_name.replace('_main','')
+        name, ok = QInputDialog.getText(self, "새로 저장", "파일 이름 (확장자 제외):", text=default_name)
+        if not ok or not name.strip(): return
+        name = re.sub(r'[\\/:*?"<>|]', '_', name.strip())
+        main_name = name + '_main.html'
+        path = os.path.join(SAVE_DIR, main_name)
+        if os.path.exists(path):
+            ans = QMessageBox.question(self, "덮어쓰기 확인", f"'{main_name}' 이 이미 있습니다.\n덮어쓰시겠습니까?",
+                                       QMessageBox.Yes | QMessageBox.No)
+            if ans != QMessageBox.Yes: return
+        self._write_main(path)
+        self.detail_panel.save_current(silent=True)
+
+    def _load_files(self):
+        # _main.html 파일 목록
+        files = sorted(
+            [f for f in os.listdir(SAVE_DIR)
+             if (f.endswith('_main.html') or re.match(r'^\d+\.html$', f))
+             and not f.startswith('_') and not f.endswith('_detail')],
+            key=lambda x: (0, int(re.match(r'^(\d+)', x).group(1))) if re.match(r'^\d+', x) else (1, x))
+        if not files:
+            QMessageBox.information(self, "불러오기", f"{SAVE_DIR} 에 저장된 파일이 없습니다."); return
+        chosen, ok = QInputDialog.getItem(self, "불러오기", "파일 선택:", files, 0, False)
+        if not ok: return
+        path = os.path.join(SAVE_DIR, chosen)
+        with open(path, 'r', encoding='utf-8') as f:
+            raw = f.read()
+        self.editor.setHtml(raw)
+        self.current_file = path
+        self._detail_dir  = self._make_detail_dir(path)
+        self._cur_date_key = None
+        self.setWindowTitle(f"문서 편집기 v2 — {chosen}")
+        self._update_tree()
+        self.statusBar().showMessage(f"불러옴: {chosen}", 3000)
+
+    def _load_docx(self):
+        path, _ = QFileDialog.getOpenFileName(self, "워드 파일 열기", os.path.expanduser("~"), "Word 파일 (*.docx)")
+        if not path: return
+        try:
+            import mammoth
+            with open(path, 'rb') as f:
+                result = mammoth.convert_to_html(f)
+            self.editor.setHtml(result.value)
+            self.current_file = None
+            self._detail_dir  = None
+            self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
+            self._update_tree()
+        except Exception as e:
+            QMessageBox.critical(self, "오류", f"워드 변환 실패:\n{e}")
+
+    def _open_file_tag(self, filename):
+        candidates = [filename]
+        if not filename.lower().endswith('.html'):
+            candidates.append(filename+'_main.html')
+            candidates.append(filename+'.html')
+        found = None
+        for name in candidates:
+            p = os.path.join(SAVE_DIR, name)
+            if os.path.exists(p): found = p; break
+        if not found:
+            fl = filename.lower()
+            for fn in os.listdir(SAVE_DIR):
+                if fn.startswith('_'): continue
+                if fl in fn.lower(): found = os.path.join(SAVE_DIR, fn); break
+        if not found:
+            self.statusBar().showMessage(f"파일 없음: {filename}", 3000); return
+        with open(found, 'r', encoding='utf-8') as f:
+            raw = f.read()
+        self.editor.setHtml(raw)
+        self.current_file = found
+        self._detail_dir  = self._make_detail_dir(found)
+        self._cur_date_key = None
+        self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(found)}")
+        self._update_tree()
+
+    # ────────────────────────────────────────────────────────────
+    #  백업
+    # ────────────────────────────────────────────────────────────
+    def _auto_backup(self):
+        now_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # 왼쪽 메인
+        if self.current_file:
+            base = os.path.splitext(os.path.basename(self.current_file))[0]
+        else:
+            base = "untitled"
+        bk_path = os.path.join(BACKUP_DIR, f"{base}_백업_{now_str}.html")
+        try:
+            with open(bk_path, 'w', encoding='utf-8') as f:
+                f.write(self.editor.toHtml())
+        except: pass
+        # 오른쪽 현재 세부
+        self.detail_panel.save_current(silent=True)
+        # 오래된 백업 정리
+        try:
+            all_f = sorted([f for f in os.listdir(BACKUP_DIR) if f.endswith('.html')], reverse=True)
+            seen = {}
+            for fn in all_f:
+                m = re.match(r'^(.+)_백업_\d{8}_\d{6}\.html$', fn)
+                key = m.group(1) if m else fn
+                seen.setdefault(key,[]).append(fn)
+            for key, lst in seen.items():
+                for old in lst[10:]:
+                    try: os.remove(os.path.join(BACKUP_DIR, old))
+                    except: pass
+        except: pass
+
+    def _restore_backup(self):
+        try: files = sorted([f for f in os.listdir(BACKUP_DIR) if f.endswith('.html')], reverse=True)
+        except: files = []
+        if not files:
+            QMessageBox.information(self, "복구", "백업 파일이 없습니다."); return
+        dlg = QDialog(self); dlg.setWindowTitle("🔄 백업 복구"); dlg.setMinimumSize(560,400)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget(); lst.setAlternatingRowColors(True)
+        for fn in files:
+            m = re.match(r'^(.+)_백업_(\d{8})_(\d{6})\.html$', fn)
+            if m: d,t=m.group(2),m.group(3); disp=f"{m.group(1)}  ·  {d[:4]}-{d[4:6]}-{d[6:]}  {t[:2]}:{t[2:4]}:{t[4:]}"
+            else: disp=fn
+            item=QListWidgetItem(disp); item.setData(Qt.UserRole,fn); lst.addItem(item)
+        lay.addWidget(lst)
+        preview=QTextEdit(); preview.setReadOnly(True); preview.setMaximumHeight(100)
+        lay.addWidget(preview)
+        def on_sel():
+            item=lst.currentItem()
+            if not item: return
+            try:
+                with open(os.path.join(BACKUP_DIR,item.data(Qt.UserRole)),'r',encoding='utf-8') as f: raw=f.read()
+                tmp=QTextDocument(); tmp.setHtml(raw); preview.setPlainText(tmp.toPlainText()[:300])
+            except: pass
+        lst.currentItemChanged.connect(lambda a,b: on_sel())
+        def do_restore():
+            item=lst.currentItem()
+            if not item: return
+            fn=item.data(Qt.UserRole)
+            if QMessageBox.question(dlg,"복구 확인",f"'{fn}' 으로 복구?",QMessageBox.Yes|QMessageBox.No)!=QMessageBox.Yes: return
+            try:
+                with open(os.path.join(BACKUP_DIR,fn),'r',encoding='utf-8') as f: raw=f.read()
+                self.editor.setHtml(raw); self._update_tree()
+                self.statusBar().showMessage(f"복구 완료: {fn}",3000); dlg.accept()
+            except Exception as e: QMessageBox.critical(dlg,"오류",str(e))
+        lst.itemDoubleClicked.connect(lambda i: do_restore())
+        btn_row=QHBoxLayout()
+        b1=QPushButton("✅ 복구"); b1.clicked.connect(do_restore)
+        b2=QPushButton("닫기"); b2.clicked.connect(dlg.reject)
+        btn_row.addWidget(b1); btn_row.addStretch(); btn_row.addWidget(b2)
+        lay.addLayout(btn_row); dlg.exec_()
+
+    # ────────────────────────────────────────────────────────────
+    #  찾아바꾸기
+    # ────────────────────────────────────────────────────────────
+    def _find_replace(self):
+        dlg = QDialog(self); dlg.setWindowTitle("찾아 바꾸기"); dlg.setFixedSize(420,200)
+        lay = QFormLayout(dlg)
+        find_inp = QLineEdit(); repl_inp = QLineEdit()
+        lay.addRow("찾기:", find_inp); lay.addRow("바꾸기:", repl_inp)
+        count_lbl = QLabel(""); lay.addRow(count_lbl)
+        btn_row = QHBoxLayout()
+        btn_all = QPushButton("전체 바꾸기")
+        btn_close = QPushButton("닫기"); btn_close.clicked.connect(dlg.close)
+        btn_row.addWidget(btn_all); btn_row.addWidget(btn_close)
+        btn_w = QWidget(); btn_w.setLayout(btn_row); lay.addRow(btn_w)
+        def do_replace():
+            q = find_inp.text(); r = repl_inp.text()
+            if not q: return
+            import html as hm
+            ed = self._cur_editor()
+            html_str = ed.toHtml()
+            q_e = hm.escape(q); r_e = hm.escape(r)
+            count = html_str.count(q_e)
+            if not count: count_lbl.setText("결과 없음"); return
+            sv = ed.verticalScrollBar().value(); cp = ed.textCursor().position()
+            ed.setHtml(html_str.replace(q_e, r_e))
+            c = ed.textCursor(); c.setPosition(min(cp, ed.document().characterCount()-1))
+            ed.setTextCursor(c); ed.verticalScrollBar().setValue(sv)
+            count_lbl.setText(f"{count}개 바꿨습니다")
+        btn_all.clicked.connect(do_replace)
+        find_inp.setText("0/"); repl_inp.setText("/"); dlg.exec_()
+
+    # ────────────────────────────────────────────────────────────
+    #  스니펫
+    # ────────────────────────────────────────────────────────────
+    def _open_snippets(self):
+        dlg = SnippetDialog(self, self.snippets)
+        if dlg.exec_() == QDialog.Accepted:
+            self.snippets = dlg.get_snippets()
+            self._save_snippets()
+
+    # ────────────────────────────────────────────────────────────
+    #  날짜 트리
+    # ────────────────────────────────────────────────────────────
+    def _on_text_changed(self):
+        self._tree_update_timer.start()
+
+    def _parse_dates(self, text):
+        lines = text.split('\n'); dates = {}; cur = None
+        for line in lines:
+            m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
+            if m:
+                cur = m.group(1).strip()
+                if cur not in dates: dates[cur] = {'lines':[], 'end':False}
+            elif line.strip() == '/===/':
+                if cur: dates[cur]['end'] = True; cur = None
+            elif cur:
+                dates[cur]['lines'].append(line)
+        return dates
+
+    def _update_tree(self):
+        if self._building or not hasattr(self,'tree'): return
+        self._building = True
+        dates = self._parse_dates(self.editor.toPlainText())
+        keys = sorted(dates, key=lambda d: (
+            int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
+        ), reverse=(self._sort_order=='desc'))
+        self.tree.clear()
+        for k in keys:
+            # 오른쪽에 세부파일이 있으면 아이콘 표시
+            has_detail = False
+            if self._detail_dir:
+                fp = os.path.join(self._detail_dir, date_key_to_filename(k))
+                has_detail = os.path.exists(fp)
+            prefix = "📝" if has_detail else "📅"
+            item = QTreeWidgetItem([f"{prefix} {k}"])
+            item.setData(0, Qt.UserRole, k)
+            item.setForeground(0, QColor("#1a73e8"))
+            f = item.font(0); f.setBold(True); item.setFont(0, f)
+            lines = [l for l in dates[k]['lines'] if l.strip()]
+            if lines:
+                ch = QTreeWidgetItem([lines[0].strip()[:40]])
+                ch.setData(0, Qt.UserRole, k); ch.setForeground(0, QColor("#888"))
+                item.addChild(ch)
+            self.tree.addTopLevelItem(item); item.setExpanded(True)
+        self._building = False
+        self._update_cal_marks()
+
+    def _sort_tree(self, order):
+        self._sort_order = order; self._update_tree()
+
+    def _tree_clicked(self, item):
+        k = item.data(0, Qt.UserRole)
+        if not k: return
+        self._scroll_to(f'/{k}/')
+        # 오른쪽도 즉시 전환
+        if self._detail_dir:
+            self.detail_panel.switch_to(k, self._detail_dir)
+            self._cur_date_key = k
+            self.lbl_left_date.setText(f"현재: {k}")
+
+    def _scroll_to(self, target):
+        cursor = self.editor.document().find(target)
+        if not cursor.isNull():
+            self.editor.setTextCursor(cursor)
+            self.editor.ensureCursorVisible()
+
+    def _scroll_to_pos(self, char_pos: int):
+        doc = self.editor.document()
+        cursor = QTextCursor(doc)
+        cursor.setPosition(min(char_pos, doc.characterCount()-1))
+        self.editor.setTextCursor(cursor)
+        self.editor.ensureCursorVisible()
+
+    # ────────────────────────────────────────────────────────────
+    #  캘린더
+    # ────────────────────────────────────────────────────────────
+    def _update_cal_marks(self):
+        text = self.editor.toPlainText()
+        hfmt = QTextCharFormat(); hfmt.setForeground(QColor("#1a73e8")); hfmt.setFontWeight(QFont.Bold)
+        self.calendar.setDateTextFormat(QDate(), QTextCharFormat())
+        for m in re.finditer(r'/(\d{2})\.(\d{2})\s+[가-힣]+요일/', text):
+            try:
+                qd = QDate(date.today().year, int(m.group(1)), int(m.group(2)))
+                self.calendar.setDateTextFormat(qd, hfmt)
+            except: pass
+
+    def _cal_clicked(self, qdate):
+        prefix = f'/{str(qdate.month()).zfill(2)}.{str(qdate.day()).zfill(2)}'
+        cursor = self.editor.document().find(prefix)
+        if not cursor.isNull():
+            self.editor.setTextCursor(cursor)
+            self.editor.ensureCursorVisible()
+
+    # ────────────────────────────────────────────────────────────
+    #  검색
+    # ────────────────────────────────────────────────────────────
+    def _focus_search(self):
+        self.search_inp.setFocus(); self.search_inp.selectAll()
+
+    def _do_search(self):
+        q = self.search_inp.text().strip()
+        self.search_list.clear(); self._search_positions = []
+        if not q: self.search_count.setText(""); return
+        doc = self.editor.document()
+        cursor = QTextCursor(doc); found = []
+        while True:
+            cursor = doc.find(q, cursor)
+            if cursor.isNull(): break
+            found.append((cursor.blockNumber()+1, cursor.block().text().strip()[:50], cursor.position()))
+        self.search_count.setText(f"총 {len(found)}건")
+        for ln, line_text, pos in found:
+            it = QListWidgetItem(f"[{ln}] {line_text}"); it.setData(Qt.UserRole, pos)
+            self.search_list.addItem(it)
+
+    def _search_jump(self, item):
+        pos = item.data(Qt.UserRole)
+        q   = self.search_inp.text().strip()
+        cursor = QTextCursor(self.editor.document())
+        cursor.setPosition(pos)
+        cursor.setPosition(min(pos+len(q), self.editor.document().characterCount()), QTextCursor.KeepAnchor)
+        self.editor.setTextCursor(cursor); self.editor.ensureCursorVisible()
+
+    # ────────────────────────────────────────────────────────────
+    #  날짜 점프
+    # ────────────────────────────────────────────────────────────
+    def _jump_date(self, direction):
+        text = self.editor.toPlainText()
+        dates = self._parse_dates(text)
+        keys = sorted(dates.keys(), key=lambda d: (
+            int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
+        ))
+        if not keys: return
+        cur_pos = self.editor.textCursor().position()
+        cur_key = None
+        for k in keys:
+            c = self.editor.document().find(f'/{k}/')
+            if not c.isNull() and c.position() <= cur_pos: cur_key = k
+        if cur_key is None: target = keys[0]
+        else:
+            idx = keys.index(cur_key)+direction
+            target = keys[max(0, min(idx, len(keys)-1))]
+        self._scroll_to(f'/{target}/')
+        self.statusBar().showMessage(f"→ {target}", 2000)
+
+    # ────────────────────────────────────────────────────────────
+    #  복합 검색
+    # ────────────────────────────────────────────────────────────
+    def _compound_search(self):
+        dlg = CompoundSearchDialog(
+            parent        = self,
+            get_text_fn   = lambda: self.editor.toPlainText(),
+            parse_dates_fn= self._parse_dates,
+            scroll_to_fn  = self._scroll_to_pos,
+        )
+        dlg.show()
+
+    # ────────────────────────────────────────────────────────────
+    #  범위 추출
+    # ────────────────────────────────────────────────────────────
+    def _extract_range(self):
+        text = self.editor.toPlainText()
+        dates = self._parse_dates(text)
+        keys = sorted(dates.keys(), key=lambda d: (
+            int(d.split(' ')[0].split('.')[0])*100 + int(d.split(' ')[0].split('.')[1])
+        ))
+        if not keys:
+            QMessageBox.information(self,"추출","날짜 섹션이 없습니다."); return
+        start, ok1 = QInputDialog.getItem(self,"범위 추출","시작:", keys, 0, False)
+        if not ok1: return
+        end, ok2 = QInputDialog.getItem(self,"범위 추출","끝:", keys, len(keys)-1, False)
+        if not ok2: return
+        si=keys.index(start); ei=keys.index(end)
+        if si>ei: si,ei=ei,si
+        selected=set(keys[si:ei+1])
+        lines=text.split('\n'); result=[]; cur=None
+        for line in lines:
+            m=re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
+            if m: cur=m.group(1).strip()
+            if cur in selected: result.append(line)
+            if line.strip()=='/===/' and cur not in selected: cur=None
+        dlg=QDialog(self); dlg.setWindowTitle(f"추출: {start} ~ {end}"); dlg.resize(680,480)
+        lay=QVBoxLayout(dlg)
+        view=QTextEdit(); view.setReadOnly(True); view.setPlainText('\n'.join(result))
+        save_btn=QPushButton("파일로 저장")
+        def save_ex():
+            path=self._next_filename()
+            with open(path,'w',encoding='utf-8') as f: f.write(view.toHtml())
+            self.statusBar().showMessage(f"추출 저장: {os.path.basename(path)}",3000)
+        save_btn.clicked.connect(save_ex)
+        lay.addWidget(view); lay.addWidget(save_btn); dlg.exec_()
+
+    # ────────────────────────────────────────────────────────────
+    #  단축키 / 자동저장
+    # ────────────────────────────────────────────────────────────
+    def _init_shortcuts(self):
+        for i in range(1,8):
+            QShortcut(QKeySequence(f"Ctrl+{i}"),self).activated.connect(
+                lambda idx=i-1: self._apply_highlight(idx))
+        for i in range(1,10):
+            QShortcut(QKeySequence(f"Alt+{i}"),self).activated.connect(
+                lambda n=i: self._apply_line_size(n))
+        QShortcut(QKeySequence("Ctrl+Alt+1"),self).activated.connect(lambda: self._emphasize(2))
+        QShortcut(QKeySequence("Ctrl+Alt+2"),self).activated.connect(lambda: self._emphasize(-2))
+        QShortcut(QKeySequence("Ctrl+Down"), self).activated.connect(lambda: self._jump_date(1))
+        QShortcut(QKeySequence("Ctrl+Up"),   self).activated.connect(lambda: self._jump_date(-1))
+        QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
+        QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
+        QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
+        QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_new)
+
+    def _init_autosave(self):
+        self.autosave_timer = QTimer()
+        self.autosave_timer.setInterval(30000)
+        self.autosave_timer.timeout.connect(lambda: self.auto_save and self._save_current())
+        self.chk_auto.stateChanged.connect(
+            lambda s: self.autosave_timer.start() if s else self.autosave_timer.stop())
+        self.backup_timer = QTimer()
+        self.backup_timer.setInterval(60000)
+        self.backup_timer.timeout.connect(self._auto_backup)
+        self.backup_timer.start()
+        self._tree_update_timer = QTimer()
+        self._tree_update_timer.setSingleShot(True)
+        self._tree_update_timer.setInterval(500)
+        self._tree_update_timer.timeout.connect(self._update_tree)
+
+    # ────────────────────────────────────────────────────────────
+    #  종료 시 세부기록 저장
+    # ────────────────────────────────────────────────────────────
+    def closeEvent(self, e):
+        self.detail_panel.save_current(silent=True)
+        super().closeEvent(e)
+
+
+# ────────────────────────────────────────────────────────────────
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = Editor()
+    win.show()
+    sys.exit(app.exec_())
+
+if __name__ == '__main__':
+    main()
