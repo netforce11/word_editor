@@ -1347,20 +1347,49 @@ class Editor(QMainWindow):
 
     def _apply_heading(self, level):
         sizes = {1:24, 2:20, 3:16}
-        c = self._cur_editor().textCursor()
-        c.select(QTextCursor.BlockUnderCursor)
+        ed = self._cur_editor(); doc = ed.document()
+        b = doc.findBlock(ed.textCursor().position())
+        c = QTextCursor(doc); c.setPosition(b.position())
+        c.setPosition(b.position() + b.length() - 1, QTextCursor.KeepAnchor)
+        c.beginEditBlock()
+        it = b.begin()
+        while not it.atEnd():                 # 상대 크기(xx-large)가 있으면 pt가 무시되므로 지움
+            frag = it.fragment()
+            f = QTextCharFormat(frag.charFormat()); f.clearProperty(QTextFormat.FontSizeAdjustment)
+            fc = QTextCursor(doc); fc.setPosition(frag.position())
+            fc.setPosition(frag.position() + frag.length(), QTextCursor.KeepAnchor); fc.setCharFormat(f)
+            it += 1
         fmt = QTextCharFormat()
         fmt.setFontPointSize(float(sizes[level])); fmt.setFontWeight(QFont.Bold)
         c.mergeCharFormat(fmt)
+        c.endEditBlock()
 
     def _emphasize(self, delta):
-        c = self._cur_editor().textCursor()
-        c.select(QTextCursor.BlockUnderCursor)
-        fmt = c.charFormat()
-        cur = fmt.fontPointSize() or 14
-        fmt.setFontPointSize(max(8, cur+delta))
-        if delta > 0: fmt.setFontWeight(QFont.Bold)
-        c.mergeCharFormat(fmt)
+        """Ctrl+Alt+1 / Ctrl+Alt+2: 줄 전체 2pt 키우기(+굵게) / 줄이기"""
+        if not isinstance(QApplication.focusWidget(), QTextEdit): return
+        self._resize_selection(delta, True)
+        if delta > 0:
+            ed = self._cur_editor(); doc = ed.document(); c0 = ed.textCursor()
+            b1, b2 = doc.findBlock(c0.selectionStart()), doc.findBlock(c0.selectionEnd())
+            c = QTextCursor(doc); c.setPosition(b1.position())
+            c.setPosition(b2.position() + b2.length() - 1, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat(); fmt.setFontWeight(QFont.Bold); c.mergeCharFormat(fmt)
+
+    @staticmethod
+    def _actual_pt(fmt, default):
+        """
+        글자의 실제 크기(pt). 저장된 HTML에는 크기가 세 가지 방식으로 들어 있음:
+        pt 값 / px 값(font-size:14px) / 상대 크기(font-size:xx-large = 제목).
+        fontPointSize()만 보면 px·상대 크기는 0으로 나와서 크기 조절이 안 먹었음.
+        """
+        if fmt.fontPointSize() > 0:
+            return fmt.fontPointSize()
+        f = fmt.font()
+        if f.pointSizeF() > 0:
+            return f.pointSizeF()
+        if f.pixelSize() > 0:
+            return f.pixelSize() * 0.75          # px → pt (96dpi 기준)
+        return default
 
     def _resize_selection(self, delta, whole_line=False):
         """
@@ -1371,8 +1400,8 @@ class Editor(QMainWindow):
         if not isinstance(QApplication.focusWidget(), QTextEdit): return
         ed = self._cur_editor()
         c = ed.textCursor()
-        default = ed.document().defaultFont().pointSizeF()
-        if default <= 0: default = 12.0
+        df = ed.document().defaultFont()
+        default = df.pointSizeF() if df.pointSizeF() > 0 else (df.pixelSize() * 0.75 if df.pixelSize() > 0 else 12.0)
         if whole_line:
             doc = ed.document()
             b1, b2 = doc.findBlock(c.selectionStart()), doc.findBlock(c.selectionEnd())
@@ -1381,15 +1410,19 @@ class Editor(QMainWindow):
             c.setPosition(b2.position() + b2.length() - 1, QTextCursor.KeepAnchor)
             if not c.hasSelection():
                 # 빈 줄: 앞으로 입력할 글자 크기만 변경
-                cur = ed.currentCharFormat().fontPointSize() or default
-                fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
-                ed.mergeCurrentCharFormat(fmt)
+                cur = self._actual_pt(ed.currentCharFormat(), default)
+                fmt = QTextCharFormat(ed.currentCharFormat())
+                fmt.clearProperty(QTextFormat.FontSizeAdjustment)
+                fmt.setFontPointSize(max(6.0, cur+delta))
+                ed.setCurrentCharFormat(fmt)
                 return
         if not c.hasSelection():
             # 선택이 없으면 앞으로 입력할 글자 크기만 변경
-            cur = ed.currentCharFormat().fontPointSize() or default
-            fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
-            ed.mergeCurrentCharFormat(fmt)
+            cur = self._actual_pt(ed.currentCharFormat(), default)
+            fmt = QTextCharFormat(ed.currentCharFormat())
+            fmt.clearProperty(QTextFormat.FontSizeAdjustment)
+            fmt.setFontPointSize(max(6.0, cur+delta))
+            ed.setCurrentCharFormat(fmt)
             return
         start, end = c.selectionStart(), c.selectionEnd()
         c.beginEditBlock()
@@ -1401,11 +1434,15 @@ class Editor(QMainWindow):
                 fs = max(frag.position(), start)
                 fe = min(frag.position()+frag.length(), end)
                 if fs < fe:
-                    cur = frag.charFormat().fontPointSize() or default
+                    cur = self._actual_pt(frag.charFormat(), default)
                     fc = QTextCursor(ed.document())
                     fc.setPosition(fs); fc.setPosition(fe, QTextCursor.KeepAnchor)
-                    fmt = QTextCharFormat(); fmt.setFontPointSize(max(6.0, cur+delta))
-                    fc.mergeCharFormat(fmt)
+                    # 기존 서식을 복사해서 크기만 바꿈. 제목의 상대 크기(xx-large)는
+                    # 지워야 pt 크기가 적용됨 (남아 있으면 pt를 무시함)
+                    fmt = QTextCharFormat(frag.charFormat())
+                    fmt.clearProperty(QTextFormat.FontSizeAdjustment)
+                    fmt.setFontPointSize(max(6.0, cur+delta))
+                    fc.setCharFormat(fmt)
                 it += 1
             block = block.next()
         c.endEditBlock()
