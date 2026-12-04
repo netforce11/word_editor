@@ -135,7 +135,7 @@ class FoldGutter(QWidget):
         super().__init__(ed)
         self.ed = ed
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("날짜 섹션 접기 / 펴기 (Ctrl+Shift+F)")
+        self.setToolTip("날짜 섹션 접기 / 펴기")
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -226,13 +226,6 @@ class EditorWidget(QTextEdit):
         if self.set_folded(header, fold):
             self.win.statusBar().showMessage(
                 f"{parse_date_key(header.text())} {'접음' if fold else '펼침'}", 1500)
-
-    def toggle_fold_at_cursor(self):
-        h = self.header_for(self.textCursor().block())
-        if h is None:
-            self.win.statusBar().showMessage("커서가 날짜 섹션 안에 있지 않습니다.", 2000)
-            return
-        self.toggle_fold(h)
 
     def fold_all(self, fold):
         b = self.document().begin(); n = 0
@@ -412,7 +405,7 @@ class EditorWidget(QTextEdit):
             hdr = self.header_for(self.cursorForPosition(e.pos()).block())
             if hdr is not None and any(True for _ in self._section_body(hdr)):
                 folded = self.is_folded(hdr)
-                menu.addAction(("▼ 이 날짜 펼치기" if folded else "▶ 이 날짜 접기") + "\tCtrl+Shift+F",
+                menu.addAction(("▼ 이 날짜 펼치기" if folded else "▶ 이 날짜 접기"),
                                lambda h=hdr: self.toggle_fold(h))
             menu.addAction("▶ 모든 날짜 접기", lambda: self.fold_all(True))
             menu.addAction("▼ 모든 날짜 펼치기", lambda: self.fold_all(False))
@@ -1668,7 +1661,6 @@ class Editor(QMainWindow):
         ]),
         ("날짜 섹션 접기 (왼쪽 본문)", [
             ("▼ / ▶ 클릭", "날짜 헤더 왼쪽 화살표: 그 날짜 내용 접기 / 펴기"),
-            ("Ctrl+Shift+F", "커서가 있는 날짜 섹션 접기 / 펴기"),
             ("본문 우클릭", "이 날짜 접기·펼치기 / 모든 날짜 접기 / 모두 펼치기"),
             ("자동 펼침", "검색·이동으로 접힌 곳에 가면 자동으로 펼쳐짐 (파일에는 저장 안 됨)"),
         ]),
@@ -2293,7 +2285,6 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Alt+Down"),  self).activated.connect(lambda: self._search_step(1))
         QShortcut(QKeySequence("Alt+Up"),    self).activated.connect(lambda: self._search_step(-1))
         QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
-        QShortcut(QKeySequence("Ctrl+Shift+F"),self).activated.connect(self.editor.toggle_fold_at_cursor)
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
