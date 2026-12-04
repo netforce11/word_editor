@@ -1119,6 +1119,7 @@ class Editor(QMainWindow):
         srch_row = QHBoxLayout()
         self.search_inp = QLineEdit(); self.search_inp.setPlaceholderText("검색어...")
         self.search_inp.returnPressed.connect(self._search_enter)
+        self.search_inp.installEventFilter(self)   # ↑/↓ 로 결과 이동
         srch_btn = QPushButton("검색"); srch_btn.clicked.connect(self._do_search); srch_btn.setFixedWidth(46)
         srch_row.addWidget(self.search_inp); srch_row.addWidget(srch_btn)
         srch_w = QWidget(); srch_w.setLayout(srch_row)
@@ -1126,6 +1127,9 @@ class Editor(QMainWindow):
         self.search_count = QLabel(""); self.search_count.setObjectName("hint")
         sp_lay.addWidget(self.search_count)
         self.search_list = QListWidget(); self.search_list.itemClicked.connect(self._search_jump)
+        # 목록에서 ↑/↓(또는 PgUp/PgDn/Home/End)로 선택이 바뀌어도 본문 이동 + 노란 강조
+        self.search_list.currentItemChanged.connect(
+            lambda cur, prev: cur is not None and self._search_jump(cur))
         self.search_list.setMaximumHeight(120)
         sp_lay.addWidget(self.search_list)
 
@@ -2217,6 +2221,12 @@ class Editor(QMainWindow):
         menu.deleteLater()   # 우클릭할 때마다 메뉴가 self 아래 쌓이던 것 정리
 
     def eventFilter(self, obj, e):
+        # 검색창에서 ↑/↓: 검색 결과 이전 / 다음 (포커스는 검색창에 그대로)
+        if obj is getattr(self, 'search_inp', None) and e.type() == QEvent.KeyPress \
+                and e.key() in (Qt.Key_Up, Qt.Key_Down) and not e.modifiers():
+            if self.search_list.count():
+                self._search_step(1 if e.key() == Qt.Key_Down else -1)
+                return True
         # 캘린더 날짜 우클릭: 먼저 그 날짜를 선택한 뒤 폼 메뉴 표시
         view = getattr(self, '_cal_view', None)
         if view is not None and obj is view.viewport() \
@@ -2266,17 +2276,16 @@ class Editor(QMainWindow):
         self._last_query = q
         self._do_search()
         if self.search_list.count():
-            self.search_list.setCurrentRow(0)
-            self._search_jump(self.search_list.item(0))
+            self.search_list.setCurrentRow(0)   # currentItemChanged → _search_jump
 
     def _search_step(self, d):
         """Alt+↓ / Alt+↑: 검색 결과 다음 / 이전 (끝에서 처음으로 순환)"""
         n = self.search_list.count()
         if not n: return
-        row = (self.search_list.currentRow() + d) % n if self.search_list.currentRow() >= 0 else 0
-        self.search_list.setCurrentRow(row)
-        self._search_jump(self.search_list.item(row))
-        self.search_count.setText(f"{row + 1} / {n}건")
+        cur = self.search_list.currentRow()
+        row = (cur + d) % n if cur >= 0 else 0
+        if row == cur: self._search_jump(self.search_list.item(row))   # 결과 1건: 다시 강조
+        else: self.search_list.setCurrentRow(row)   # currentItemChanged → _search_jump
 
     def _search_jump(self, item):
         pos = item.data(Qt.UserRole)
@@ -2284,8 +2293,19 @@ class Editor(QMainWindow):
         cursor = QTextCursor(self.editor.document())
         cursor.setPosition(pos)
         cursor.setPosition(min(pos+len(q), self.editor.document().characterCount()), QTextCursor.KeepAnchor)
-        self.editor.setTextCursor(cursor); self.editor.ensureCursorVisible()
+        self.editor.setTextCursor(cursor)   # 접힌 섹션이면 _reveal_cursor 가 펼침
+        self._center_cursor()
         self._flash_line(pos)
+        row, n = self.search_list.row(item), self.search_list.count()
+        if row >= 0: self.search_count.setText(f"{row + 1} / {n}건")
+
+    def _center_cursor(self):
+        """커서 줄을 화면 세로 가운데쯤으로 스크롤 (위·아래 문맥이 함께 보이게)"""
+        ed = self.editor
+        ed.ensureCursorVisible()
+        sb = ed.verticalScrollBar()
+        r = ed.cursorRect()
+        sb.setValue(sb.value() + r.center().y() - ed.viewport().height() // 2)
 
     def _flash_line(self, pos, ms=1500):
         """검색 결과로 이동한 줄 전체를 노란 배경으로 잠깐 표시 (ms 후 자동 해제)"""
