@@ -894,7 +894,7 @@ class Editor(QMainWindow):
         tbtn("H2", lambda: self._apply_heading(2))
         tbtn("H3", lambda: self._apply_heading(3))
         tbtn("📤범위추출",             self._extract_range)
-        tbtn("🔍복합검색\nCtrl+Alt+F", self._compound_search)
+        tbtn("🔍복합검색\nCtrl+Shift+F", self._compound_search)
         tb.addSeparator()
 
         self.chk_auto = QCheckBox("자동저장")
@@ -1561,7 +1561,7 @@ class Editor(QMainWindow):
             ("Ctrl+F", "검색창으로 이동 (왼쪽 본문)"),
             ("검색창 ↵", "검색 후 첫 결과로 이동, 한 번 더 ↵ → 다음 결과"),
             ("Alt+↓ / Alt+↑", "검색 결과 다음 / 이전으로 이동"),
-            ("Ctrl+Alt+F", "복합 검색"),
+            ("Ctrl+Shift+F", "복합 검색 (예전 키 Ctrl+Alt+F도 계속 동작)"),
             ("Ctrl+클릭", "클릭한 단어를 모든 날짜(본문 + 메모)에서 검색"),
             ("캘린더 날짜 클릭", "본문의 해당 날짜로 이동"),
             ("<파일명> 클릭", "해당 파일 열기"),
@@ -2218,7 +2218,8 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("F1"),        self).activated.connect(self._show_help)
         QShortcut(QKeySequence("Alt+Down"),  self).activated.connect(lambda: self._search_step(1))
         QShortcut(QKeySequence("Alt+Up"),    self).activated.connect(lambda: self._search_step(-1))
-        QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)
+        QShortcut(QKeySequence("Ctrl+Shift+F"),self).activated.connect(self._compound_search)
+        QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)  # 예전 키
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
