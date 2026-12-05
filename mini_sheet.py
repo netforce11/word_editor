@@ -10,7 +10,7 @@ mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아
   (노란 칸 입력 → 파란 칸 목표 매도·예상 손익 등 자동 계산)
 - 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (입력값/수식만)
 """
-import csv, io, json, math, os, re
+import csv, html, io, json, math, os, re
 
 # ────────────────────────────────────────────────────────────────
 #  수식 계산기 (Qt 없이 단독 사용/테스트 가능)
@@ -47,6 +47,36 @@ def idx_to_col(i: int) -> str:
 def split_ref(ref: str):
     m = re.fullmatch(r'([A-Za-z]+)(\d+)', ref)
     return int(m.group(2)) - 1, col_to_idx(m.group(1))
+
+
+# 수식 안의 셀 주소(A1, B2:C5). 함수 이름(LOG10( 등)과 단어 중간은 제외.
+_FORMULA_REF = re.compile(r'(?<![A-Za-z0-9_.])([A-Za-z]{1,3}\d+)(?::([A-Za-z]{1,3}\d+))?'
+                          r'(?![A-Za-z0-9_(:])')
+
+
+def formula_refs(text):
+    """'=A1+SUM(B2:C3)' → [(start, end, 'A1', (r1, c1, r2, c2)), ...] (편집 중 하이라이트용)"""
+    if not text.startswith('='):
+        return []
+    out = []
+    for m in _FORMULA_REF.finditer(text):
+        (r1, c1) = split_ref(m.group(1))
+        (r2, c2) = split_ref(m.group(2)) if m.group(2) else (r1, c1)
+        r1, r2 = sorted((r1, r2)); c1, c2 = sorted((c1, c2))
+        if r1 < 0:                                   # A0 같은 잘못된 주소
+            continue
+        out.append((m.start(), m.end(), m.group(0).upper(), (r1, c1, r2, c2)))
+    return out
+
+
+def ref_slot_ok(text, pos):
+    """커서 위치에 셀 주소를 끼워 넣을 수 있나? ('=' '+' '(' ',' ':' 등 바로 뒤)"""
+    if not text.startswith('='):
+        return False
+    before = text[:pos].rstrip()
+    after = text[pos:].lstrip()
+    return bool(before) and before[-1] in '=+-*/^(,;:<>&' and \
+        (not after or after[0] in ')+-*/^,;<>&%')
 
 
 def tokenize(src: str):
@@ -676,15 +706,16 @@ def parse_tsv(text):
 # ────────────────────────────────────────────────────────────────
 #  Qt 위젯 (오른쪽 메모 패널 안에 표시)
 # ────────────────────────────────────────────────────────────────
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QKeySequence, QColor, QFont
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut, QMenu,
+from PyQt5.QtCore import Qt, QEvent, QTimer
+from PyQt5.QtGui import QKeySequence, QColor, QFont, QPainter, QPen
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut, QLineEdit, QMenu,
                              QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange,
                              QStyledItemDelegate,
                              QPushButton, QApplication, QAbstractItemView, QMessageBox)
 
 ROWS, COLS = 40, 8
 RAW = Qt.UserRole
+REF_COLORS = ['#1a73e8', '#d93025', '#188038', '#a142f4', '#e37400', '#00838f']   # 참조 칸 박스 색
 STYLE_BG = {'input': '#fff8d6', 'calc': '#eef4ff', 'pct': '#eef4ff', 'title': '#e8f5e9', 'memo': '#fafafa'}
 
 
@@ -704,6 +735,16 @@ def _wrap(text, width=30):
 class _RawDelegate(QStyledItemDelegate):
     """편집할 때는 수식 원본을, 평소엔 계산값을 보여줌"""
 
+    def createEditor(self, parent, option, index):
+        ed = super().createEditor(parent, option, index)
+        if isinstance(ed, QLineEdit):
+            self.parent().attach_editor(ed)
+        return ed
+
+    def destroyEditor(self, editor, index):
+        self.parent().detach_editor(editor)
+        super().destroyEditor(editor, index)
+
     def setEditorData(self, editor, index):
         editor.setText(index.data(RAW) or '')
 
@@ -717,10 +758,134 @@ class _RawDelegate(QStyledItemDelegate):
             self.closeEditor.emit(editor, QStyledItemDelegate.NoHint)
             self.parent().move_down()
             return True
+        # 수식 편집 중 표를 마우스로 누르면 → 바로 닫지 말고, 셀 주소 넣기인지 표가 먼저 판단
+        if e.type() == QEvent.FocusOut and e.reason() == Qt.MouseFocusReason and \
+                isinstance(editor, QLineEdit) and editor.text().startswith('=') and \
+                QApplication.focusWidget() is self.parent():
+            QTimer.singleShot(0, lambda: self.parent().late_focus_out(editor))
+            return True
         return super().eventFilter(editor, e)
 
 
 class _SheetTable(QTableWidget):
+    """수식 편집 중: 참조 칸에 색 박스, 칸 클릭/드래그 → 수식에 주소 삽입"""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.editor = None        # 지금 열린 편집칸 (QLineEdit)
+        self.refs = []            # [(r1, c1, r2, c2, 색)] 박스 그릴 참조
+        self.on_refs = None       # 참조가 바뀔 때 알림 (위 수식 줄 색칠용)
+        self._pick = None         # 클릭으로 넣은 주소의 (시작, 끝) 위치 → 다시 누르면 교체
+        self._anchor = None       # 드래그 시작 칸
+
+    # ── 편집칸 연결 ──
+    def attach_editor(self, ed):
+        self.editor, self._pick, self._anchor = ed, None, None
+        ed.textChanged.connect(self._refs_changed)
+        ed.textEdited.connect(self._end_pick)       # 직접 타이핑하면 클릭 교체 모드 끝
+
+    def detach_editor(self, ed):
+        if self.editor is ed:
+            self.editor, self._pick, self._anchor = None, None, None
+            self._set_refs('', [])
+
+    def late_focus_out(self, ed):
+        """마우스로 포커스를 뺏겼는데 주소 넣기가 아니었으면 → 평소처럼 저장하고 닫기"""
+        if self.editor is not ed or ed.hasFocus():
+            return
+        d = self.itemDelegate()
+        d.commitData.emit(ed)
+        d.closeEditor.emit(ed, QStyledItemDelegate.NoHint)
+
+    def _end_pick(self, *_):
+        self._pick = None
+
+    def _refs_changed(self, text):
+        refs = formula_refs(text)
+        colors, boxes = {}, []
+        for _s, _e, name, rect in refs:
+            col = colors.setdefault(name, REF_COLORS[len(colors) % len(REF_COLORS)])
+            boxes.append(rect + (col,))
+        self._set_refs(text, boxes, [(s, e, colors[n]) for s, e, n, _ in refs])
+
+    def _set_refs(self, text, boxes, spans=()):
+        if boxes or self.refs:
+            self.refs = boxes
+            self.viewport().update()
+        if self.on_refs:
+            self.on_refs(text, spans)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if not self.refs:
+            return
+        p = QPainter(self.viewport())
+        n_rows, m = self.rowCount(), self.model()
+        for r1, c1, r2, c2, col in self.refs:
+            if r1 >= n_rows or c1 >= COLS:
+                continue
+            r2, c2 = min(r2, n_rows - 1), min(c2, COLS - 1)
+            rect = self.visualRect(m.index(r1, c1)).united(self.visualRect(m.index(r2, c2)))
+            fill = QColor(col); fill.setAlpha(30)
+            p.fillRect(rect, fill)
+            p.setPen(QPen(QColor(col), 2))
+            p.drawRect(rect.adjusted(1, 1, -1, -1))
+        p.end()
+
+    # ── 클릭으로 주소 넣기 ──
+    def _can_pick(self):
+        ed = self.editor
+        if ed is None or not ed.text().startswith('='):
+            return False
+        if self._pick and ed.cursorPosition() == self._pick[1] and not ed.hasSelectedText():
+            return True
+        self._pick = None
+        pos = ed.selectionStart() if ed.hasSelectedText() else ed.cursorPosition()
+        t = ed.text()
+        if ed.hasSelectedText():
+            t = t[:pos] + t[pos + len(ed.selectedText()):]
+        return ref_slot_ok(t, pos)
+
+    def _put_ref(self, r1, c1, r2, c2):
+        ed = self.editor
+        r1, r2 = sorted((r1, r2)); c1, c2 = sorted((c1, c2))
+        ref = f"{idx_to_col(c1)}{r1 + 1}"
+        if (r1, c1) != (r2, c2):
+            ref += f":{idx_to_col(c2)}{r2 + 1}"
+        t = ed.text()
+        if self._pick:
+            s, e = self._pick
+        elif ed.hasSelectedText():
+            s = ed.selectionStart(); e = s + len(ed.selectedText())
+        else:
+            s = e = ed.cursorPosition()
+        ed.setText(t[:s] + ref + t[e:])
+        ed.setCursorPosition(s + len(ref))
+        self._pick = (s, s + len(ref))
+
+    def mousePressEvent(self, e):
+        idx = self.indexAt(e.pos())
+        if e.button() == Qt.LeftButton and idx.isValid() and self._can_pick():
+            self._anchor = (idx.row(), idx.column())
+            self._put_ref(*self._anchor, *self._anchor)
+            self.editor.setFocus()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._anchor and self.editor is not None and e.buttons() & Qt.LeftButton:
+            idx = self.indexAt(e.pos())
+            if idx.isValid():
+                self._put_ref(*self._anchor, idx.row(), idx.column())   # 드래그 → A1:B3
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._anchor:
+            self._anchor = None
+            return
+        super().mouseReleaseEvent(e)
+
     def move_down(self):
         r, c = self.currentRow(), self.currentColumn()
         if 0 <= r < self.rowCount() - 1:
@@ -785,6 +950,7 @@ class MiniSheetWidget(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setWordWrap(True); self.table.setTextElideMode(Qt.ElideNone)
         self.table.installEventFilter(self)
+        self.table.on_refs = self._show_formula
         for key, fn in ((QKeySequence.Copy, self._copy), (QKeySequence.Cut, self._cut),
                         (QKeySequence.Paste, self._paste)):
             sc = QShortcut(key, self.table); sc.setContext(Qt.WidgetShortcut)
@@ -954,7 +1120,22 @@ class MiniSheetWidget(QWidget):
         self.sheet.set(ref, item.data(RAW))
         self._fill(); self._show_current(); self._save()
 
+    def _show_formula(self, text, spans):
+        """편집 중인 수식을 위 줄에 표시, 참조 주소는 박스와 같은 색으로"""
+        if self.table.editor is None:
+            self._show_current(); return
+        r, c = self.table.currentRow(), self.table.currentColumn()
+        out, last = [], 0
+        for s, e, col in spans:
+            out.append(html.escape(text[last:s]))
+            out.append(f'<b style="color:{col}">{html.escape(text[s:e])}</b>')
+            last = e
+        out.append(html.escape(text[last:]))
+        self.lbl_cell.setTextFormat(Qt.RichText)
+        self.lbl_cell.setText(f"{idx_to_col(c)}{r + 1}:&nbsp; {''.join(out)}")
+
     def _show_current(self):
+        self.lbl_cell.setTextFormat(Qt.PlainText)
         r, c = self.table.currentRow(), self.table.currentColumn()
         if r < 0 or c < 0:
             self.lbl_cell.setText(" ")
@@ -1054,6 +1235,8 @@ class MiniSheetWidget(QWidget):
         self._show_current(); self._save()
 
     def _context_menu(self, pos):
+        if self.table.state() == QAbstractItemView.EditingState:
+            return                         # 수식 입력 중에는 표 메뉴를 띄우지 않음
         m = QMenu(self.table)
         m.addAction("복사\tCtrl+C", self._copy)
         m.addAction("잘라내기\tCtrl+X", self._cut)
