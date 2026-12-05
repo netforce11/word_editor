@@ -628,6 +628,18 @@ class DetailPanel(QWidget):
             self._autosave_timer.stop()
             self.save_current(silent=True)
 
+    def reset(self):
+        """다른 문서 페이지로 바꿀 때: 지금 메모 저장 후 빈 상태로 (계산표 위젯도 해제)"""
+        self.save_if_dirty()
+        self._release_sheet()
+        self._cur_key = self._cur_path = None
+        self._loading = True
+        self.editor.clear()
+        self._loading = False
+        self._dirty = False
+        self.lbl_date.setText("세부 기록")
+        self.lbl_saved.setText("")
+
     def get_editor(self):
         return self.editor
 
@@ -941,6 +953,26 @@ class CompoundSearchDialog(QDialog):
         else: QMessageBox.information(self, "선택 없음", "행을 선택해 주세요.")
 
 # ────────────────────────────────────────────────────────────────
+#  열린 페이지 (문서 / 계산표) 한 개
+# ────────────────────────────────────────────────────────────────
+class _Page:
+    """
+    kind='doc'  : 왼쪽 본문 문서. doc(QTextDocument)를 에디터에 끼워 바꿔 보여줌.
+                  doc가 None이면 아직 안 읽은 상태(다시 시작 시 복원된 페이지) → 처음 클릭할 때 읽음.
+    kind='sheet': 단독 계산표. widget(MiniSheetWidget)도 처음 열 때 만듦.
+    """
+    __slots__ = ('kind', 'path', 'name', 'doc', 'widget', 'cursor', 'scroll')
+
+    def __init__(self, kind, path=None, name=None, doc=None):
+        self.kind, self.path, self.name, self.doc = kind, path, name, doc
+        self.widget = None
+        self.cursor = self.scroll = 0
+
+
+SHEET_DIR = os.path.join(SAVE_DIR, "sheets")   # 단독 계산표 (이름.sheet.json)
+
+
+# ────────────────────────────────────────────────────────────────
 #  Main Window
 # ────────────────────────────────────────────────────────────────
 class Editor(QMainWindow):
@@ -955,6 +987,8 @@ class Editor(QMainWindow):
         self._detail_dir  = None          # 세부 파일 폴더
         self._cur_date_key = None         # 현재 감지된 날짜 키
         self._backup_needed = False       # 마지막 백업 뒤 왼쪽 본문이 바뀌었는지
+        self._pages  = []                 # 열린 페이지 목록 (_Page)
+        self._active = None               # 지금 보이는 페이지
         self._cursor_track_timer = QTimer(self)
         self._cursor_track_timer.setSingleShot(True)
         self._cursor_track_timer.setInterval(300)
@@ -968,21 +1002,32 @@ class Editor(QMainWindow):
 
     # ── 마지막 작업 파일 ─────────────────────────────────────────
     def _remember_file(self):
-        if not self.current_file: return
+        # 'path' = 마지막 문서, 'pages' = 열려 있던 페이지들 (다음 시작 때 트리에 복원)
+        pages = [{'kind': p.kind, 'path': self._page_path(p), 'name': p.name}
+                 for p in self._pages if self._page_path(p)]
+        if not self.current_file and not pages: return
         try:
             with open(LAST_FILE, 'w', encoding='utf-8') as f:
-                json.dump({'path': self.current_file}, f, ensure_ascii=False)
+                json.dump({'path': self.current_file, 'pages': pages}, f, ensure_ascii=False)
         except Exception: pass
 
     def _restore_last_file(self):
         """프로그램 시작 시 마지막으로 작업하던 파일 자동 열기"""
         if self.current_file: return
-        path = None
+        path, saved_pages = None, []
         try:
             with open(LAST_FILE, encoding='utf-8') as f:
-                path = json.load(f).get('path')
+                last = json.load(f)
+            path, saved_pages = last.get('path'), last.get('pages') or []
         except Exception:
             pass
+        # 지난번 열려 있던 다른 페이지들: 트리에만 올려두고 내용은 클릭할 때 읽음 (메모리 절약)
+        for sp in saved_pages:
+            pp, kind = sp.get('path'), sp.get('kind')
+            if kind not in ('doc', 'sheet') or not pp or (kind == 'doc' and pp == path): continue
+            if (kind == 'doc' and not os.path.exists(pp)) or self._find_page(pp, kind): continue
+            self._pages.append(_Page(kind, pp, sp.get('name')))
+        self._refresh_pages()
         if not path or not os.path.exists(path):
             # 기록이 없으면(첫 실행 등) 가장 최근에 수정된 _main.html 파일
             try:
@@ -994,11 +1039,13 @@ class Editor(QMainWindow):
         if not path: return
         with open(path, 'r', encoding='utf-8') as f:
             self.editor.setHtml(f.read())
+        self.editor.document().setModified(False)
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
         self._cur_date_key = None
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self._update_tree()
+        self._refresh_pages()
         self._remember_file()
         self.statusBar().showMessage(f"마지막 작업 파일 열림: {os.path.basename(path)}", 3000)
 
@@ -1093,6 +1140,34 @@ class Editor(QMainWindow):
         self.side_panel.setStyleSheet("background:#fafafa;border-right:1px solid #e0e0e0;")
         sp_lay = QVBoxLayout(self.side_panel)
         sp_lay.setContentsMargins(6,6,6,6); sp_lay.setSpacing(8)
+
+        # 열린 페이지 트리 (문서 / 계산표 여러 개)
+        pg_lbl = QLabel("📑 열린 페이지"); pg_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
+        btn_add_doc = QToolButton(); btn_add_doc.setText("＋문서")
+        btn_add_doc.setToolTip("새 문서 / 저장된 문서를 새 페이지로 열기")
+        m_doc = QMenu(btn_add_doc)
+        m_doc.addAction("📄 빈 문서", self._new_doc_page)
+        m_doc.addAction("📂 저장된 문서 열기…", self._open_doc_page)
+        btn_add_doc.setMenu(m_doc); btn_add_doc.setPopupMode(QToolButton.InstantPopup)
+        btn_add_sheet = QToolButton(); btn_add_sheet.setText("＋계산표")
+        btn_add_sheet.setToolTip("새 계산표 / 저장된 계산표를 새 페이지로 열기")
+        m_sheet = QMenu(btn_add_sheet)
+        m_sheet.addAction("📊 새 계산표", self._new_sheet_page)
+        m_sheet.addAction("📂 저장된 계산표 열기…", self._open_sheet_page)
+        btn_add_sheet.setMenu(m_sheet); btn_add_sheet.setPopupMode(QToolButton.InstantPopup)
+        pg_row = QHBoxLayout(); pg_row.addWidget(pg_lbl); pg_row.addStretch()
+        pg_row.addWidget(btn_add_doc); pg_row.addWidget(btn_add_sheet)
+        sp_lay.addLayout(pg_row)
+        self.page_tree = QTreeWidget(); self.page_tree.setHeaderHidden(True)
+        self.page_tree.setIndentation(14)
+        self.page_tree.setToolTip("클릭: 그 페이지로 전환 · 우클릭: 저장 / 닫기 (Ctrl+PgUp/PgDn: 이전/다음 페이지)")
+        self.page_tree.itemClicked.connect(self._page_clicked)
+        self.page_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.page_tree.customContextMenuRequested.connect(self._page_menu)
+        sp_lay.addWidget(self.page_tree)
+
+        sep0 = QFrame(); sep0.setFrameShape(QFrame.HLine); sep0.setStyleSheet("color:#e0e0e0;")
+        sp_lay.addWidget(sep0)
 
         cal_lbl = QLabel("📅 캘린더"); cal_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
         btn_help = QPushButton("❓ 도움말"); btn_help.setFixedHeight(22)
@@ -1198,12 +1273,22 @@ class Editor(QMainWindow):
         # ── 최상위 레이아웃: 사이드바 | 에디터 스플리터 ──────────
         self._main_splitter = QSplitter(Qt.Horizontal)
         self._main_splitter.addWidget(self.side_panel)
-        self._main_splitter.addWidget(self._editor_splitter)
+        # 문서 페이지 = 에디터 스플리터(0번), 계산표 페이지는 각자 위젯으로 추가
+        self._page_stack = QStackedWidget()
+        self._page_stack.addWidget(self._editor_splitter)
+        self._main_splitter.addWidget(self._page_stack)
         self._main_splitter.setStretchFactor(0, 0)
         self._main_splitter.setStretchFactor(1, 1)
         self._main_splitter.setHandleWidth(1)
         self._main_splitter.setStyleSheet("QSplitter::handle{background:#e0e0e0;}")
         self.setCentralWidget(self._main_splitter)
+
+        # 첫 페이지 = 지금 왼쪽 에디터의 문서
+        doc = self.editor.document()
+        doc.setParent(self)   # 원래 부모는 에디터 내부 → setDocument로 바꿀 때 Qt가 지워버림
+        self._active = _Page('doc', doc=doc)
+        self._pages = [self._active]
+        self._refresh_pages()
 
         self.statusBar().showMessage("준비됨", 2000)
 
@@ -1406,6 +1491,259 @@ class Editor(QMainWindow):
             self.btn_toggle_side.setText("◀ 사이드")
         self._side_visible = not self._side_visible
         self._side_anim.start()
+
+    # ────────────────────────────────────────────────────────────
+    #  열린 페이지 — 문서 / 계산표 여러 개를 트리로 관리
+    #   문서 페이지는 QTextDocument만 바꿔 끼움 → 날짜 목록·검색·세부기록 등
+    #   기존 기능이 모든 문서에서 그대로 동작. 계산표 페이지는 처음 열 때만 생성.
+    # ────────────────────────────────────────────────────────────
+    def _page_path(self, p):
+        if p is self._active and p.kind == 'doc':
+            return self.current_file
+        return p.path
+
+    def _page_title(self, p):
+        path = self._page_path(p)
+        if p.kind == 'doc':
+            if path:
+                return re.sub(r'(_main)?\.html$', '', os.path.basename(path))
+            return p.name or "제목 없음"
+        return p.name or os.path.basename(path or '').replace('.sheet.json', '') or "계산표"
+
+    def _find_page(self, path, kind='doc'):
+        if not path: return None
+        ap = os.path.abspath(path)
+        for p in self._pages:
+            pp = self._page_path(p)
+            if p.kind == kind and pp and os.path.abspath(pp) == ap:
+                return p
+        return None
+
+    def _refresh_pages(self):
+        if not hasattr(self, 'page_tree'): return
+        t = self.page_tree
+        t.blockSignals(True); t.clear()
+        groups = {}
+        for kind, label in (('doc', "📄 문서"), ('sheet', "📊 계산표")):
+            n = sum(1 for p in self._pages if p.kind == kind)
+            if not n: continue
+            g = QTreeWidgetItem([f"{label} ({n})"])
+            g.setFlags(Qt.ItemIsEnabled)
+            g.setForeground(0, QColor("#666"))
+            t.addTopLevelItem(g); g.setExpanded(True)
+            groups[kind] = g
+        for i, p in enumerate(self._pages):
+            title = self._page_title(p)
+            mod = p.kind == 'doc' and p.doc is not None and p.doc.isModified() and p is not self._active
+            it = QTreeWidgetItem([title + (" •" if mod else "")])
+            it.setData(0, Qt.UserRole, i)
+            it.setToolTip(0, self._page_path(p) or "저장 전 (파일 없음)")
+            if p is self._active:
+                f = it.font(0); f.setBold(True); it.setFont(0, f)
+                it.setForeground(0, QColor("#1a73e8"))
+            groups[p.kind].addChild(it)
+            if p is self._active:
+                t.setCurrentItem(it)
+        t.blockSignals(False)
+        # 줄 수만큼만 높이 (많아지면 최대 8줄 + 스크롤) → 아래 캘린더·날짜 목록 자리 확보
+        rows = len(groups) + len(self._pages)
+        t.setFixedHeight(min(rows, 8) * (t.sizeHintForRow(0) if t.topLevelItemCount() else 24) + 6)
+
+    def _page_at(self, item):
+        i = item.data(0, Qt.UserRole) if item else None
+        return self._pages[i] if isinstance(i, int) and 0 <= i < len(self._pages) else None
+
+    def _page_clicked(self, item):
+        p = self._page_at(item)
+        if p: self._switch_page(p)
+
+    def _page_menu(self, pos):
+        p = self._page_at(self.page_tree.itemAt(pos))
+        m = QMenu(self)
+        if p:
+            if p is not self._active:
+                m.addAction("↪ 이 페이지로 전환", lambda: self._switch_page(p))
+            if p.kind == 'doc':
+                m.addAction("💾 저장", lambda: (self._switch_page(p), self._save_current()))
+            m.addAction("✕ 페이지 닫기", lambda: self._close_page(p))
+            m.addSeparator()
+        m.addAction("📄 빈 문서", self._new_doc_page)
+        m.addAction("📂 저장된 문서 열기…", self._open_doc_page)
+        m.addAction("📊 새 계산표", self._new_sheet_page)
+        m.addAction("📂 저장된 계산표 열기…", self._open_sheet_page)
+        m.exec_(self.page_tree.viewport().mapToGlobal(pos))
+
+    def _cycle_page(self, d):
+        if len(self._pages) < 2: return
+        i = self._pages.index(self._active)
+        self._switch_page(self._pages[(i + d) % len(self._pages)])
+
+    def _leave_page(self):
+        """지금 페이지에서 나가기 전: 세부 메모·백업 처리, 커서 위치 기억"""
+        p = self._active
+        if p is None or p.kind != 'doc': return
+        self._auto_backup()            # 바뀐 게 있을 때만 백업 (세부 메모도 저장)
+        p.path   = self.current_file
+        p.cursor = self.editor.textCursor().position()
+        p.scroll = self.editor.verticalScrollBar().value()
+
+    def _load_page_doc(self, p):
+        doc = QTextDocument(self)
+        doc.setDefaultFont(QFont("맑은 고딕", 12))
+        DateHighlighter(doc)
+        if p.path:
+            try:
+                with open(p.path, 'r', encoding='utf-8') as f:
+                    doc.setHtml(f.read())
+            except Exception as ex:
+                doc.deleteLater()
+                QMessageBox.warning(self, "열기 실패", f"{p.path}\n{ex}")
+                return False
+        doc.setModified(False)
+        p.doc = doc
+        return True
+
+    def _switch_page(self, p):
+        if p is self._active:
+            if p.kind == 'sheet' and p.widget: p.widget.table.setFocus()
+            return
+        if p.kind == 'doc' and p.doc is None and not self._load_page_doc(p):
+            self._pages.remove(p); self._refresh_pages(); return
+        self._leave_page()
+        self._active = p
+        if p.kind == 'doc':
+            self.editor.setDocument(p.doc)
+            self.current_file  = p.path
+            self._detail_dir   = self._make_detail_dir(p.path) if p.path else None
+            self._cur_date_key = None
+            self.lbl_left_date.setText("")
+            self.detail_panel.reset()
+            c = QTextCursor(p.doc)
+            c.setPosition(min(p.cursor, max(p.doc.characterCount() - 1, 0)))
+            self.editor.setTextCursor(c)
+            sc = p.scroll
+            QTimer.singleShot(0, lambda: self.editor.verticalScrollBar().setValue(sc))
+            self._page_stack.setCurrentIndex(0)
+            self._tree_update_timer.stop()
+            self._backup_needed = False    # 나갈 때 이미 백업함
+            self._update_tree()
+            self._detect_active_date()
+            self.editor.setFocus()
+        else:
+            if p.widget is None:
+                from mini_sheet import MiniSheetWidget      # 계산표를 처음 열 때만 불러옴
+                p.widget = MiniSheetWidget(
+                    on_close=lambda p=p: QTimer.singleShot(0, lambda: self._close_page(p)))
+                p.widget.load(p.path, self._page_title(p))
+                self._page_stack.addWidget(p.widget)
+            p.widget.show()
+            self._page_stack.setCurrentWidget(p.widget)
+            p.widget.table.setFocus()
+        self.setWindowTitle(f"문서 편집기 v2 — {self._page_title(p)}")
+        self._refresh_pages()
+        self._remember_file()
+
+    def _add_page(self, p):
+        self._pages.append(p)
+        self._switch_page(p)
+
+    def _new_doc_page(self):
+        n = 1
+        names = {p.name for p in self._pages}
+        while f"새 문서 {n}" in names: n += 1
+        p = _Page('doc', name=f"새 문서 {n}")
+        self._load_page_doc(p)
+        self._add_page(p)
+        self.statusBar().showMessage("새 문서 페이지 — Ctrl+S로 이름 정해 저장", 3000)
+
+    def _main_files(self):
+        return sorted(
+            [f for f in os.listdir(SAVE_DIR)
+             if (f.endswith('_main.html') or re.match(r'^\d+\.html$', f))
+             and not f.startswith('_') and not f.endswith('_detail')],
+            key=lambda x: (0, int(re.match(r'^(\d+)', x).group(1))) if re.match(r'^\d+', x) else (1, x))
+
+    def _open_doc_page(self, path=None):
+        if not path:
+            files = self._main_files()
+            if not files:
+                QMessageBox.information(self, "열기", f"{SAVE_DIR} 에 저장된 파일이 없습니다."); return
+            chosen, ok = QInputDialog.getItem(self, "새 페이지로 열기", "문서 선택:", files, 0, False)
+            if not ok: return
+            path = os.path.join(SAVE_DIR, chosen)
+        p = self._find_page(path)
+        if p is None:
+            p = _Page('doc', path)
+            if not self._load_page_doc(p): return
+            self._pages.append(p)
+        self._switch_page(p)
+
+    def _sheet_files(self):
+        try:
+            return sorted(f for f in os.listdir(SHEET_DIR) if f.endswith('.sheet.json'))
+        except OSError:
+            return []
+
+    def _open_sheet(self, path, name):
+        p = self._find_page(path, 'sheet')
+        if p is None:
+            p = _Page('sheet', path, name)
+            self._pages.append(p)
+        self._switch_page(p)
+
+    def _new_sheet_page(self):
+        used = {f[:-len('.sheet.json')] for f in self._sheet_files()} | \
+               {p.name for p in self._pages if p.kind == 'sheet'}
+        n = 1
+        while f"계산표{n}" in used: n += 1
+        name, ok = QInputDialog.getText(self, "새 계산표", "계산표 이름:", text=f"계산표{n}")
+        if not ok or not name.strip(): return
+        name = re.sub(r'[\\/:*?"<>|]', '_', name.strip())
+        path = os.path.join(SHEET_DIR, name + '.sheet.json')
+        if os.path.exists(path):
+            self.statusBar().showMessage(f"'{name}' 계산표가 이미 있어 그것을 엽니다", 3000)
+        self._open_sheet(path, name)
+
+    def _open_sheet_page(self):
+        files = self._sheet_files()
+        if not files:
+            QMessageBox.information(self, "계산표 열기", "저장된 계산표가 없습니다.\n'📊 새 계산표'로 만들어 보세요.")
+            return
+        names = [f[:-len('.sheet.json')] for f in files]
+        name, ok = QInputDialog.getItem(self, "계산표 열기", "계산표 선택:", names, 0, False)
+        if not ok: return
+        self._open_sheet(os.path.join(SHEET_DIR, name + '.sheet.json'), name)
+
+    def _close_page(self, p):
+        if p not in self._pages: return
+        if p.kind == 'doc' and sum(1 for q in self._pages if q.kind == 'doc') == 1:
+            self.statusBar().showMessage("문서 페이지는 하나 이상 있어야 합니다", 3000)
+            return
+        if p.kind == 'doc' and p.doc is not None and p.doc.isModified():
+            ans = QMessageBox.question(
+                self, "페이지 닫기", f"'{self._page_title(p)}' 바뀐 내용을 저장할까요?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if ans == QMessageBox.Cancel: return
+            if ans == QMessageBox.Save:
+                self._switch_page(p); self._save_current()
+                if p.doc.isModified(): return      # 이름 입력 취소 등
+        if p is self._active:
+            i = self._pages.index(p)
+            rest = self._pages[:i] + self._pages[i + 1:]
+            nxt = next((q for q in reversed(rest[:i]) if q.kind == 'doc'), None) or \
+                  next(q for q in rest if q.kind == 'doc')
+            if p.kind == 'doc':
+                self._backup_needed = False   # 닫는 문서 백업은 위에서 처리
+                self.detail_panel.save_if_dirty()
+            self._switch_page(nxt)
+        self._pages.remove(p)
+        if p.doc is not None:
+            p.doc.deleteLater(); p.doc = None
+        if p.widget is not None:
+            self._page_stack.removeWidget(p.widget)
+            p.widget.deleteLater(); p.widget = None
+        self._refresh_pages()
+        self._remember_file()
 
     # ────────────────────────────────────────────────────────────
     #  날짜 자동 감지 → 오른쪽 패널 연동
@@ -1767,6 +2105,14 @@ class Editor(QMainWindow):
             ("=OPTFEE(B2,B3,B5,B8)", "옵션 수수료 (브로커, 상품, 프리미엄, 수량)"),
             ("경고 줄 (자동)", "🔴 수수료 비중 10% 초과 · 🟠 최소 $1.00 / SPY 조기 배정 · 🟡 프리미엄 $0.05 미만"),
         ]),
+        ("열린 페이지 (여러 문서 / 계산표)", [
+            ("＋문서 / ＋계산표", "사이드바 맨 위: 빈 문서·저장된 문서, 새 계산표·저장된 계산표를 새 페이지로 열기"),
+            ("트리 클릭", "그 페이지로 전환 (문서는 날짜 목록·세부 기록까지 그 문서 기준으로 바뀜)"),
+            ("트리 우클릭", "저장 / 페이지 닫기 / 새 페이지"),
+            ("Ctrl+PgUp / PgDn", "이전 / 다음 페이지"),
+            ("•  표시", "다른 페이지에서 고친 뒤 아직 저장 안 함"),
+            ("계산표 페이지", "data/sheets/이름.sheet.json 에 입력할 때마다 자동 저장"),
+        ]),
         ("파일", [
             ("Ctrl+S / Alt+S", "저장"),
             ("Alt+O", "파일 열기"),
@@ -1836,8 +2182,10 @@ class Editor(QMainWindow):
         """왼쪽 에디터 → 파일 저장, detail_dir 갱신"""
         with open(path, 'w', encoding='utf-8') as f:
             f.write(self.editor.toHtml())
+        self.editor.document().setModified(False)
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
+        self._refresh_pages()
         self._remember_file()
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self.statusBar().showMessage(f"저장됨: {os.path.basename(path)}", 3000)
@@ -1871,30 +2219,43 @@ class Editor(QMainWindow):
 
     def _load_files(self):
         # _main.html 파일 목록
-        files = sorted(
-            [f for f in os.listdir(SAVE_DIR)
-             if (f.endswith('_main.html') or re.match(r'^\d+\.html$', f))
-             and not f.startswith('_') and not f.endswith('_detail')],
-            key=lambda x: (0, int(re.match(r'^(\d+)', x).group(1))) if re.match(r'^\d+', x) else (1, x))
+        files = self._main_files()
         if not files:
             QMessageBox.information(self, "불러오기", f"{SAVE_DIR} 에 저장된 파일이 없습니다."); return
         chosen, ok = QInputDialog.getItem(self, "불러오기", "파일 선택:", files, 0, False)
         if not ok: return
         path = os.path.join(SAVE_DIR, chosen)
+        if self._switch_if_open(path): return
         with open(path, 'r', encoding='utf-8') as f:
             raw = f.read()
         self.editor.setHtml(raw)
+        self.editor.document().setModified(False)
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
         self._cur_date_key = None
         self._remember_file()
         self.setWindowTitle(f"문서 편집기 v2 — {chosen}")
         self._update_tree()
+        self._refresh_pages()
         self.statusBar().showMessage(f"불러옴: {chosen}", 3000)
+
+    def _switch_if_open(self, path):
+        """그 파일이 다른 페이지에 이미 열려 있으면 그 페이지로 전환 (같은 파일을 두 곳에서 고치지 않게)"""
+        p = self._find_page(path)
+        if p is not None and p is not self._active:
+            self._switch_page(p)
+            self.statusBar().showMessage(f"이미 열린 페이지로 전환: {self._page_title(p)}", 3000)
+            return True
+        if self._active.kind != 'doc':       # 계산표 페이지에서 열면 → 새 문서 페이지로
+            self._open_doc_page(path)
+            return True
+        return False
 
     def _load_docx(self):
         path, _ = QFileDialog.getOpenFileName(self, "워드 파일 열기", os.path.expanduser("~"), "Word 파일 (*.docx)")
         if not path: return
+        if self._active.kind != 'doc':       # 계산표 페이지에서 열면 → 새 문서 페이지에
+            self._new_doc_page()
         try:
             import mammoth
             with open(path, 'rb') as f:
@@ -1902,8 +2263,10 @@ class Editor(QMainWindow):
             self.editor.setHtml(result.value)
             self.current_file = None
             self._detail_dir  = None
+            self._active.name = os.path.basename(path)
             self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
             self._update_tree()
+            self._refresh_pages()
         except Exception as e:
             QMessageBox.critical(self, "오류", f"워드 변환 실패:\n{e}")
 
@@ -1923,15 +2286,18 @@ class Editor(QMainWindow):
                 if fl in fn.lower(): found = os.path.join(SAVE_DIR, fn); break
         if not found:
             self.statusBar().showMessage(f"파일 없음: {filename}", 3000); return
+        if self._switch_if_open(found): return
         with open(found, 'r', encoding='utf-8') as f:
             raw = f.read()
         self.editor.setHtml(raw)
+        self.editor.document().setModified(False)
         self.current_file = found
         self._detail_dir  = self._make_detail_dir(found)
         self._remember_file()
         self._cur_date_key = None
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(found)}")
         self._update_tree()
+        self._refresh_pages()
 
     # ────────────────────────────────────────────────────────────
     #  백업
@@ -2419,6 +2785,8 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
+        QShortcut(QKeySequence("Ctrl+PgDown"), self).activated.connect(lambda: self._cycle_page(1))
+        QShortcut(QKeySequence("Ctrl+PgUp"),   self).activated.connect(lambda: self._cycle_page(-1))
 
     def _init_autosave(self):
         self.autosave_timer = QTimer(self)
@@ -2439,6 +2807,21 @@ class Editor(QMainWindow):
     #  종료 시 세부기록 저장
     # ────────────────────────────────────────────────────────────
     def closeEvent(self, e):
+        # 뒤에 열려 있는(안 보이는) 문서 페이지에 저장 안 한 내용이 있으면 물어봄
+        bg = [p for p in self._pages if p.kind == 'doc' and p is not self._active
+              and p.doc is not None and p.doc.isModified()]
+        if bg:
+            names = ", ".join(self._page_title(p) for p in bg)
+            ans = QMessageBox.question(
+                self, "저장 안 한 페이지", f"저장하지 않은 페이지가 있습니다:\n{names}\n\n모두 저장할까요?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if ans == QMessageBox.Cancel:
+                e.ignore(); return
+            if ans == QMessageBox.Save:
+                for p in bg:
+                    self._switch_page(p); self._save_current()
+                if any(p.doc.isModified() for p in bg):
+                    e.ignore(); return
         self.detail_panel.save_current(silent=True)
         self._remember_file()
         super().closeEvent(e)

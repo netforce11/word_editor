@@ -948,7 +948,7 @@ class MiniSheetWidget(QWidget):
     def _delete_all(self):
         if not self.sheet.cells:
             self._hide(); return
-        if QMessageBox.question(self, "계산표 삭제", "이 날짜의 계산표를 모두 지울까요?") \
+        if QMessageBox.question(self, "계산표 삭제", "이 계산표를 모두 지울까요?") \
                 != QMessageBox.Yes:
             return
         self.sheet, self.styles = Sheet(), {}
