@@ -10,7 +10,7 @@ mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아
   (노란 칸 입력 → 파란 칸 목표 매도·예상 손익 등 자동 계산)
 - 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (입력값/수식만)
 """
-import json, math, os, re
+import csv, io, json, math, os, re
 
 # ────────────────────────────────────────────────────────────────
 #  수식 계산기 (Qt 없이 단독 사용/테스트 가능)
@@ -637,13 +637,50 @@ def translate_label(text, to_en):
     return text
 
 
+# ── 복사/붙여넣기 도우미 (Qt 없이 테스트 가능) ─────────────────────
+_REF_IN_FORMULA = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z]+)(\d+)(?![A-Za-z0-9_])')
+
+
+def shift_formula(raw, dr, dc):
+    """수식 안의 셀 참조를 (dr, dc)만큼 옮김 (엑셀의 상대 참조 붙여넣기).
+    수식이 아니면 그대로. 표 밖으로 밀려난 참조는 #REF 로 바꿔 오류로 표시."""
+    if not raw.startswith('=') or (dr == 0 and dc == 0):
+        return raw
+
+    def sub(m):
+        r, c = int(m.group(2)) - 1 + dr, col_to_idx(m.group(1)) + dc
+        return f"{idx_to_col(c)}{r + 1}" if r >= 0 and c >= 0 else '#REF'
+    return '=' + _REF_IN_FORMULA.sub(sub, raw[1:])
+
+
+def to_tsv(rows):
+    """2차원 문자열 목록 → 탭/줄바꿈 텍스트 (엑셀·구글 시트와 같은 형식).
+    탭·줄바꿈·따옴표가 든 칸만 따옴표로 감쌈."""
+    def q(t):
+        return '"' + t.replace('"', '""') + '"' if any(ch in t for ch in '\t\n\r"') else t
+    return '\n'.join('\t'.join(q(t) for t in row) for row in rows)
+
+
+def parse_tsv(text):
+    """탭/줄바꿈 텍스트 → 2차원 문자열 목록. 맨 끝 빈 줄은 버림."""
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if text.endswith('\n'):
+        text = text[:-1]
+    if '"' in text:
+        rows = list(csv.reader(io.StringIO(text), delimiter='\t'))
+    else:
+        rows = [line.split('\t') for line in text.split('\n')]
+    return rows or [['']]
+
+
 # ────────────────────────────────────────────────────────────────
 #  Qt 위젯 (오른쪽 메모 패널 안에 표시)
 # ────────────────────────────────────────────────────────────────
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence, QColor, QFont
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut,
-                             QTableWidget, QTableWidgetItem, QStyledItemDelegate,
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut, QMenu,
+                             QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange,
+                             QStyledItemDelegate,
                              QPushButton, QApplication, QAbstractItemView, QMessageBox)
 
 ROWS, COLS = 40, 8
@@ -705,6 +742,7 @@ class MiniSheetWidget(QWidget):
         self.path = None
         self.sheet, self.styles = Sheet(), {}
         self._updating = False
+        self._clip = None      # 이 표에서 복사한 내용: (클립보드 텍스트, 원본 수식 칸, 스타일 칸, 시작 행, 시작 열)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
@@ -747,8 +785,12 @@ class MiniSheetWidget(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setWordWrap(True); self.table.setTextElideMode(Qt.ElideNone)
         self.table.installEventFilter(self)
-        sc = QShortcut(QKeySequence.Copy, self.table); sc.setContext(Qt.WidgetShortcut)
-        sc.activated.connect(self._copy)
+        for key, fn in ((QKeySequence.Copy, self._copy), (QKeySequence.Cut, self._cut),
+                        (QKeySequence.Paste, self._paste)):
+            sc = QShortcut(key, self.table); sc.setContext(Qt.WidgetShortcut)
+            sc.activated.connect(fn)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
         lay.addWidget(self.table)
 
         for r in range(ROWS):
@@ -924,26 +966,102 @@ class MiniSheetWidget(QWidget):
         if obj is self.table and e.type() == e.KeyPress and \
                 e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
                 self.table.state() != QAbstractItemView.EditingState:
-            changed = False
-            for it in self.table.selectedItems():
-                ref = f"{idx_to_col(it.column())}{it.row() + 1}"
-                if ref in self.sheet.cells:
-                    self.sheet.set(ref, ''); changed = True
-            if changed:
-                self._fill(); self._show_current(); self._save()
+            self._clear_selected()
             return True
         return super().eventFilter(obj, e)
 
+    def _clear_selected(self):
+        changed = False
+        for it in self.table.selectedItems():
+            ref = f"{idx_to_col(it.column())}{it.row() + 1}"
+            if ref in self.sheet.cells:
+                self.sheet.set(ref, ''); changed = True
+        if changed:
+            self._fill(); self._show_current(); self._save()
+
+    # ── 복사 / 잘라내기 / 붙여넣기 ────────────────────────────────
+    def _sel_box(self):
+        """선택 영역을 감싸는 사각형 (top, left, bottom, right). 선택이 없으면 현재 칸."""
+        rngs = self.table.selectedRanges()
+        if rngs:
+            return (min(g.topRow() for g in rngs), min(g.leftColumn() for g in rngs),
+                    max(g.bottomRow() for g in rngs), max(g.rightColumn() for g in rngs))
+        r, c = self.table.currentRow(), self.table.currentColumn()
+        return (r, c, r, c) if r >= 0 and c >= 0 else None
+
     def _copy(self):
-        """선택 영역의 계산값을 탭 구분 텍스트로 복사 (엑셀/메모 붙여넣기용)"""
-        rng = self.table.selectedRanges()
-        if not rng:
+        """선택 영역을 클립보드로 복사.
+        클립보드엔 화면에 보이는 값(탭/줄바꿈 구분) → 엑셀·구글 시트·메모에 그대로 붙여넣기.
+        이 표 안에서 붙여넣으면 수식과 칸 색까지 복사 (수식의 셀 참조는 엑셀처럼 옮겨짐)."""
+        box = self._sel_box()
+        if not box:
             return
-        rg = rng[0]
-        lines = ['\t'.join(self.table.item(r, c).text()
-                           for c in range(rg.leftColumn(), rg.rightColumn() + 1))
-                 for r in range(rg.topRow(), rg.bottomRow() + 1)]
-        QApplication.clipboard().setText('\n'.join(lines))
+        t, l, b, r = box
+        refs = [[f"{idx_to_col(c)}{row + 1}" for c in range(l, r + 1)] for row in range(t, b + 1)]
+        shown = [[self.table.item(row, c).text() for c in range(l, r + 1)] for row in range(t, b + 1)]
+        text = to_tsv(shown)
+        self._clip = (text, [[self.sheet.cells.get(x, '') for x in row] for row in refs],
+                      [[self.styles.get(x) for x in row] for row in refs], t, l)
+        QApplication.clipboard().setText(text)
+        n = (b - t + 1) * (r - l + 1)
+        self.lbl_saved.setText(f"{n}칸 복사됨" if n > 1 else "복사됨")
+
+    def _cut(self):
+        self._copy()
+        self._clear_selected()
+
+    def _paste(self):
+        """클립보드 내용을 현재 칸부터 붙여넣기.
+        한 칸을 복사해서 여러 칸을 선택하고 붙여넣으면 선택한 칸 모두에 채움."""
+        box = self._sel_box()
+        if not box:
+            return
+        text = QApplication.clipboard().text()
+        internal = self._clip is not None and self._clip[0] == text
+        if internal:
+            _, raws, styles, src_r, src_c = self._clip
+        elif text:
+            raws, styles, src_r, src_c = parse_tsv(text), None, None, None
+        else:
+            return
+        t, l, b, r = box
+        h, w = len(raws), max(len(row) for row in raws)
+        if h == 1 and w == 1:                  # 한 칸 → 선택 영역 전체에 채움
+            bh, bw = b - t + 1, r - l + 1
+        else:
+            bh, bw = h, w
+        for i in range(bh):
+            for j in range(bw):
+                row, col = t + i, l + j
+                if col >= COLS:
+                    continue                   # 표 오른쪽 밖은 버림
+                si, sj = i % h, j % w
+                raw = raws[si][sj] if sj < len(raws[si]) else ''
+                ref = f"{idx_to_col(col)}{row + 1}"
+                if internal:
+                    raw = shift_formula(raw, row - (src_r + si), col - (src_c + sj))
+                    st = styles[si][sj]
+                    if st:
+                        self.styles[ref] = st
+                    else:
+                        self.styles.pop(ref, None)
+                self.sheet.set(ref, raw)
+        self._fill()
+        self.table.clearSelection()
+        last_c = min(l + bw, COLS) - 1
+        self.table.setCurrentCell(t, l)
+        self.table.setRangeSelected(QTableWidgetSelectionRange(t, l, t + bh - 1, last_c), True)
+        self._show_current(); self._save()
+
+    def _context_menu(self, pos):
+        m = QMenu(self.table)
+        m.addAction("복사\tCtrl+C", self._copy)
+        m.addAction("잘라내기\tCtrl+X", self._cut)
+        a = m.addAction("붙여넣기\tCtrl+V", self._paste)
+        a.setEnabled(bool(QApplication.clipboard().text()))
+        m.addSeparator()
+        m.addAction("지우기\tDelete", self._clear_selected)
+        m.exec_(self.table.viewport().mapToGlobal(pos))
 
     def _delete_all(self):
         if not self.sheet.cells:
