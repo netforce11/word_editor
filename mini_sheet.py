@@ -2,8 +2,9 @@
 mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아래에 표 표시)
 
 - 외부 라이브러리 없음 (PyQt5 + 표준 라이브러리만)
-- 셀에 숫자/글자 입력, '='로 시작하면 수식
-    예) =A1*B2+3   =SUM(A1:A10)   =PMT(5%/12, 36, -10000000)
+- 셀에 숫자/글자 입력, '='로 시작하면 수식 (대소문자 무관, Enter → 계산값 표시)
+    예) =A1*B2+3   =sum(c1:C100)   =(A1+C2)/2   =PMT(5%/12, 36, -10000000)
+- 처음 40행, 마지막 행에서 Enter/↓ 하면 20행씩 자동으로 늘어남
 - 함수: SUM AVERAGE MIN MAX COUNT ROUND ABS
         PV FV PMT NPER NPV IRR  (엑셀과 같은 부호 규칙)
 - 옵션 매수 양식: 콜 매수 / 풋 매수 / 콜 스프레드 / 풋 스프레드
@@ -684,15 +685,31 @@ class _RawDelegate(QStyledItemDelegate):
 
 
 class _SheetTable(QTableWidget):
+    GROW = 20                                  # 마지막 행에서 아래로 가면 늘릴 행 수
+
+    def grow(self, n=GROW):
+        """행 n개 추가 (빈 칸 아이템 포함). 행 수 제한 없이 아래로 계속 입력 가능."""
+        old, blocked = self.rowCount(), self.blockSignals(True)   # 빈 칸 생성은 변경 아님
+        self.setRowCount(old + n)
+        for r in range(old, old + n):
+            for c in range(self.columnCount()):
+                self.setItem(r, c, QTableWidgetItem())
+        self.blockSignals(blocked)
+
     def move_down(self):
         r, c = self.currentRow(), self.currentColumn()
-        if 0 <= r < self.rowCount() - 1:
-            self.setCurrentCell(r + 1, c)
+        if r < 0:
+            return
+        if r >= self.rowCount() - 1:
+            self.grow()
+        self.setCurrentCell(r + 1, c)
 
     def keyPressEvent(self, e):
-        # 편집 중이 아닐 때 Enter → 아래 칸으로
-        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and self.state() != self.EditingState:
-            self.move_down(); return
+        # 편집 중이 아닐 때 Enter / ↓ (마지막 행) → 아래 칸으로, 필요하면 행 추가
+        if self.state() != self.EditingState:
+            if e.key() in (Qt.Key_Return, Qt.Key_Enter) or \
+                    (e.key() == Qt.Key_Down and self.currentRow() == self.rowCount() - 1):
+                self.move_down(); return
         super().keyPressEvent(e)
 
 
@@ -841,11 +858,7 @@ class MiniSheetWidget(QWidget):
         self._updating = True
         need = max([split_ref(k)[0] for k in self.sheet.cells] + [ROWS - 1]) + 1
         if need > self.table.rowCount():
-            old = self.table.rowCount()
-            self.table.setRowCount(need + 10)
-            for r in range(old, need + 10):
-                for c in range(COLS):
-                    self.table.setItem(r, c, QTableWidgetItem())
+            self.table.grow(need + 10 - self.table.rowCount())
         bold = QFont(); bold.setBold(True)
         self.table.clearSpans()
         for ref, st in self.styles.items():          # 설명 줄은 표 전체 너비로
