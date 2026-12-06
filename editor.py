@@ -807,7 +807,9 @@ class CompoundSearchDialog(QDialog):
         kw_row = QHBoxLayout()
         self.inp_keyword = QLineEdit()
         self.inp_keyword.setPlaceholderText("검색어 (쉼표로 AND 검색)")
-        self.inp_keyword.returnPressed.connect(self._run_search)
+        self.inp_keyword.returnPressed.connect(self._keyword_enter)
+        self.inp_keyword.installEventFilter(self)   # ↑/↓ 로 결과 이동
+        self._last_query = None
         self.chk_case = QCheckBox("대소문자 구분")
         kw_row.addWidget(self.inp_keyword); kw_row.addSpacing(8)
         kw_row.addWidget(self.chk_case); kw_row.addStretch()
@@ -820,7 +822,8 @@ class CompoundSearchDialog(QDialog):
         btn_search.setStyleSheet(
             "QPushButton{background:#1a73e8;color:#fff;border:none;border-radius:6px;"
             "font-size:13px;padding:0 20px;}QPushButton:hover{background:#1558b0;}")
-        btn_search.clicked.connect(self._run_search)
+        btn_search.clicked.connect(self._search_and_select_first)
+        btn_search.setAutoDefault(False)   # Enter 가 버튼까지 눌러 검색이 두 번 돌던 것 방지
         self.lbl_count = QLabel("")
         self.lbl_count.setStyleSheet("font-size:12px;color:#555;")
         btn_row.addWidget(btn_search); btn_row.addSpacing(12)
@@ -843,11 +846,16 @@ class CompoundSearchDialog(QDialog):
             "QHeaderView::section{background:#f5f5f5;border:none;border-bottom:1px solid #ddd;"
             "padding:6px 8px;font-weight:600;font-size:12px;}")
         self.table.itemDoubleClicked.connect(self._jump_to_result)
+        # ↑/↓/PgUp/PgDn/Home/End 로 행이 바뀌면 본문 이동 + 노란 줄 강조 (Ctrl+F 목록과 같음)
+        self.table.currentCellChanged.connect(
+            lambda r, c, pr, pc: r >= 0 and r != pr and self._jump_row(r))
+        self.table.installEventFilter(self)          # 표에서 Enter: 다음 결과
         root.addWidget(self.table)
         bottom_row = QHBoxLayout()
         btn_jump = QPushButton("→ 본문으로 이동"); btn_jump.clicked.connect(self._jump_to_selected)
         btn_close = QPushButton("닫기"); btn_close.clicked.connect(self.close)
-        hint = QLabel("더블클릭으로 해당 위치로 이동합니다.")
+        btn_jump.setAutoDefault(False); btn_close.setAutoDefault(False)
+        hint = QLabel("Enter: 다음 결과 · ↑/↓: 이전/다음 · 더블클릭: 해당 위치로 이동")
         hint.setStyleSheet("font-size:10px;color:#aaa;")
         bottom_row.addWidget(hint); bottom_row.addStretch()
         bottom_row.addWidget(btn_jump); bottom_row.addWidget(btn_close)
@@ -911,15 +919,22 @@ class CompoundSearchDialog(QDialog):
                     if kw_c in check: matched.append(kw)
                     else: all_match = False; break
                 if all_match:
-                    char_pos = starts[ln-1]
-                    self._results.append((dk, ln, line_text.strip()[:80], ', '.join(matched), char_pos))
+                    # 첫 검색어가 나온 자리로 이동 + 그 글자를 선택 (못 찾으면 줄 처음)
+                    kw0 = keywords[0] if case else keywords[0].lower()
+                    off = max(check.find(kw0), 0)
+                    char_pos = starts[ln-1] + off
+                    self._results.append((dk, ln, line_text.strip()[:80], ', '.join(matched),
+                                          char_pos, len(keywords[0])))
+        self._last_query = (keyword, case, self.chk_all_dates.isChecked(),
+                            self.cmb_from.currentText(), self.cmb_to.currentText())
         self._populate_table()
 
     def _populate_table(self):
         self.table.setRowCount(0)
         count = len(self._results)
         self.lbl_count.setText(f"총 <b>{count}</b>건" if count else "결과 없음")
-        for i, (dk, ln, preview, matched_kw, char_pos) in enumerate(self._results):
+        self.table.blockSignals(True)   # 채우는 동안 currentCellChanged 로 본문이 움직이지 않게
+        for i, (dk, ln, preview, matched_kw, char_pos, _n) in enumerate(self._results):
             self.table.insertRow(i)
             di = QTableWidgetItem(dk); di.setForeground(QColor("#1a73e8"))
             f = di.font(); f.setBold(True); di.setFont(f)
@@ -929,15 +944,59 @@ class CompoundSearchDialog(QDialog):
             di.setData(Qt.UserRole, char_pos)
             self.table.setItem(i,0,di); self.table.setItem(i,1,li)
             self.table.setItem(i,2,pi); self.table.setItem(i,3,ki)
+        self.table.setCurrentCell(-1, -1)
+        self.table.blockSignals(False)
+
+    # ── 키보드 탐색 (Ctrl+F 검색과 같은 방식) ──────────────────────
+    def _cur_query(self):
+        return (self.inp_keyword.text().strip(), self.chk_case.isChecked(),
+                self.chk_all_dates.isChecked(),
+                self.cmb_from.currentText(), self.cmb_to.currentText())
+
+    def _keyword_enter(self):
+        """검색어 칸 Enter: 조건이 바뀌었으면 새로 검색 후 첫 결과, 같으면 다음 결과"""
+        if self._results and self._cur_query() == self._last_query:
+            self._step(1)
+        else:
+            self._search_and_select_first()
+
+    def _search_and_select_first(self):
+        self._run_search()
+        if self._results: self.table.setCurrentCell(0, 0)   # currentCellChanged → _jump_row
+
+    def _step(self, d):
+        """다음(+1) / 이전(-1) 결과로 (끝에서 처음으로 순환)"""
+        n = self.table.rowCount()
+        if not n: return
+        cur = self.table.currentRow()
+        row = (cur + d) % n if cur >= 0 else 0
+        if row == cur: self._jump_row(row)   # 결과 1건: 다시 강조
+        else: self.table.setCurrentCell(row, 0)   # currentCellChanged → _jump_row
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.KeyPress and not (e.modifiers() & ~Qt.KeypadModifier):
+            k = e.key()
+            # 검색어 칸 ↑/↓: 이전/다음 결과 (포커스는 검색어 칸에 그대로)
+            if obj is self.inp_keyword and k in (Qt.Key_Up, Qt.Key_Down) and self._results:
+                self._step(1 if k == Qt.Key_Down else -1); return True
+            # 결과 표 Enter: 다음 결과
+            if obj is self.table and k in (Qt.Key_Return, Qt.Key_Enter):
+                self._step(1); return True
+        return super().eventFilter(obj, e)
+
+    def _jump_row(self, row):
+        if not (0 <= row < len(self._results)): return
+        _dk, _ln, _p, _kw, pos, n = self._results[row]
+        self.table.scrollToItem(self.table.item(row, 0))
+        self.scroll_to(pos, n)
+        self.lbl_count.setText(f"<b>{row + 1}</b> / {len(self._results)}건")
 
     def _jump_to_result(self, item):
-        pos = item.data(Qt.UserRole)
-        if pos is not None: self.scroll_to(pos)
+        self._jump_row(item.row())
 
     def _jump_to_selected(self):
         row = self.table.currentRow()
-        item = self.table.item(row, 0)
-        if item: self._jump_to_result(item)
+        if row >= 0: self._jump_row(row)
         else: QMessageBox.information(self, "선택 없음", "행을 선택해 주세요.")
 
 # ────────────────────────────────────────────────────────────────
@@ -2301,6 +2360,17 @@ class Editor(QMainWindow):
         row, n = self.search_list.row(item), self.search_list.count()
         if row >= 0: self.search_count.setText(f"{row + 1} / {n}건")
 
+    def _jump_highlight(self, pos, length=0):
+        """복합 검색 결과로 이동: 검색어 선택 + 화면 가운데 + 노란 줄 강조 (Ctrl+F 와 같음)"""
+        doc = self.editor.document()
+        pos = max(0, min(pos, doc.characterCount() - 1))
+        cursor = QTextCursor(doc)
+        cursor.setPosition(pos)
+        cursor.setPosition(min(pos + length, doc.characterCount() - 1), QTextCursor.KeepAnchor)
+        self.editor.setTextCursor(cursor)   # 접힌 섹션이면 _reveal_cursor 가 펼침
+        self._center_cursor()
+        self._flash_line(pos)
+
     def _center_cursor(self):
         """커서 줄을 화면 세로 가운데쯤으로 스크롤 (위·아래 문맥이 함께 보이게)"""
         ed = self.editor
@@ -2355,7 +2425,7 @@ class Editor(QMainWindow):
             parent        = self,
             get_text_fn   = lambda: self.editor.toPlainText(),
             parse_dates_fn= self._parse_dates,
-            scroll_to_fn  = self._scroll_to_pos,
+            scroll_to_fn  = self._jump_highlight,
         )
         # 모달이 아니라서 닫혀도 부모(self) 아래 남아 있었음 → 닫으면 결과 표와 함께 해제
         dlg.setAttribute(Qt.WA_DeleteOnClose)
