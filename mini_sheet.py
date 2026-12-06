@@ -703,6 +703,75 @@ def parse_tsv(text):
     return rows or [['']]
 
 
+# ── 행/열/빈칸 삽입 (Qt 없이 테스트 가능) ─────────────────────────
+def _mover(kind, top, left, bottom, right):
+    """삽입 종류별로 (행, 열) → 옮겨진 (행, 열) 함수.
+    row: top 이상 행을 아래로 / col: left 이상 열을 오른쪽으로
+    down: left~right 열에서 top 이상 칸만 아래로 / right: top~bottom 행에서 left 이상 칸만 오른쪽으로"""
+    nr, nc = bottom - top + 1, right - left + 1
+
+    def move(r, c):
+        if kind == 'row' and r >= top:
+            return r + nr, c
+        if kind == 'col' and c >= left:
+            return r, c + nc
+        if kind == 'down' and left <= c <= right and r >= top:
+            return r + nr, c
+        if kind == 'right' and top <= r <= bottom and c >= left:
+            return r, c + nc
+        return r, c
+
+    def range_ok(r1, c1, r2, c2):
+        """빈칸 삽입 때 범위는 밀리는 줄/열 안에 통째로 들어 있을 때만 고침 (엑셀과 같음)"""
+        if kind == 'down':
+            return left <= min(c1, c2) and max(c1, c2) <= right
+        if kind == 'right':
+            return top <= min(r1, r2) and max(r1, r2) <= bottom
+        return True
+    move.range_ok = range_ok
+    return move
+
+
+def adjust_refs(raw, move):
+    """수식 안의 셀 주소를 move(행, 열)에 따라 고침. 범위(A1:B5)는 양 끝을 각각 고침
+    → 범위 중간에 넣으면 범위가 늘어남 (엑셀과 같음). 함수 이름(LOG10( 등)은 건드리지 않음."""
+    if not raw.startswith('='):
+        return raw
+
+    def one(ref):
+        r, c = split_ref(ref)
+        r2, c2 = move(r, c)
+        return f"{idx_to_col(c2)}{r2 + 1}"
+
+    def sub(m):
+        if m.group(2):
+            ok = getattr(move, 'range_ok', None)
+            if ok and not ok(*split_ref(m.group(1)), *split_ref(m.group(2))):
+                return m.group(0)
+            return one(m.group(1)) + ':' + one(m.group(2))
+        return one(m.group(1))
+    return '=' + _FORMULA_REF.sub(sub, raw[1:])
+
+
+def insert_cells(cells, styles, kind, top, left, bottom, right, max_cols=None):
+    """선택 영역(top,left)~(bottom,right) 기준으로 빈 행/열/칸 삽입.
+    kind: 'row' 한 줄(선택 높이만큼) / 'col' 한 열(선택 너비만큼) /
+          'down' 빈칸 넣고 아래로 밀기 / 'right' 빈칸 넣고 오른쪽으로 밀기.
+    반환: (새 cells, 새 styles). 표 오른쪽 끝(max_cols) 밖으로 밀려나는 내용이 있으면 ValueError."""
+    move = _mover(kind, top, left, bottom, right)
+    new_cells, new_styles = {}, {}
+    for src, dst in ((cells, new_cells), (styles, new_styles)):
+        for ref, v in src.items():
+            r, c = move(*split_ref(ref))
+            if max_cols is not None and c >= max_cols:
+                if src is cells or ref in cells or v == 'input':
+                    raise ValueError("오른쪽 끝 칸에 내용이 있어서 더 밀 수 없습니다")
+                continue
+            dst[f"{idx_to_col(c)}{r + 1}"] = v
+    new_cells = {k: adjust_refs(v, move) for k, v in new_cells.items()}
+    return new_cells, new_styles
+
+
 # ────────────────────────────────────────────────────────────────
 #  Qt 위젯 (오른쪽 메모 패널 안에 표시)
 # ────────────────────────────────────────────────────────────────
@@ -1244,7 +1313,47 @@ class MiniSheetWidget(QWidget):
         a.setEnabled(bool(QApplication.clipboard().text()))
         m.addSeparator()
         m.addAction("지우기\tDelete", self._clear_selected)
+        box = self._sel_box()
+        if box:
+            t, l, b, r = box
+            h, w = b - t + 1, r - l + 1
+            m.addSeparator()
+            m.addAction(f"한 줄 삽입 (위에 {h}줄)" if h > 1 else "한 줄 삽입",
+                        lambda: self._insert('row'))
+            m.addAction(f"한 열 삽입 (왼쪽에 {w}열)" if w > 1 else "한 열 삽입",
+                        lambda: self._insert('col'))
+            m.addAction("빈칸 아래로 삽입", lambda: self._insert('down'))
+            m.addAction("빈칸 우측 삽입", lambda: self._insert('right'))
         m.exec_(self.table.viewport().mapToGlobal(pos))
+
+    # ── 행 / 열 / 빈칸 삽입 ────────────────────────────────────
+    def _insert(self, kind):
+        """선택 영역 기준으로 빈 행/열/칸을 넣고, 수식의 셀 주소도 같이 옮김"""
+        box = self._sel_box()
+        if not box:
+            return
+        t, l, b, r = box
+        try:
+            cells, styles = insert_cells(self.sheet.cells, self.styles, kind, t, l, b, r, COLS)
+        except ValueError as e:
+            QMessageBox.information(self, "삽입할 수 없음", str(e))
+            return
+        self.sheet, self.styles = Sheet(cells), styles
+        self._clip = None                  # 복사해 둔 원래 위치가 바뀌었으므로 내부 복사 정보는 버림
+        self.table.clearSpans()
+        for row in range(self.table.rowCount()):   # 설명 줄 높이는 _fill 이 새 위치에 다시 맞춤
+            self.table.setRowHeight(row, self.table.verticalHeader().defaultSectionSize())
+        self._fill()
+        self.table.clearSelection()
+        if kind == 'row':
+            rng = QTableWidgetSelectionRange(t, 0, b, COLS - 1)
+        elif kind == 'col':
+            rng = QTableWidgetSelectionRange(0, l, self.table.rowCount() - 1, r)
+        else:
+            rng = QTableWidgetSelectionRange(t, l, b, r)
+        self.table.setCurrentCell(t, l)
+        self.table.setRangeSelected(rng, True)
+        self._show_current(); self._save()
 
     def _delete_all(self):
         if not self.sheet.cells:
