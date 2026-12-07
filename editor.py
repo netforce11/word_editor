@@ -628,6 +628,16 @@ class DetailPanel(QWidget):
             self._autosave_timer.stop()
             self.save_current(silent=True)
 
+    def reset(self):
+        """왼쪽 문서(탭)가 바뀔 때: 지금 메모를 저장하고 빈 상태로 (계산표도 해제)"""
+        self.save_if_dirty()
+        self._cur_key  = None
+        self._cur_path = None
+        self._load_file()
+        self.lbl_date.setText("세부 기록")
+        self.lbl_saved.setText("")
+        self._sync_sheet()
+
     def get_editor(self):
         return self.editor
 
@@ -1023,6 +1033,7 @@ class Editor(QMainWindow):
         self._init_ui()
         self._init_shortcuts()
         self._init_autosave()
+        self._add_doc_tab(self._make_doc(), None)   # 처음엔 빈 문서 탭 하나
         QTimer.singleShot(0, self._restore_last_file)
 
     # ── 마지막 작업 파일 ─────────────────────────────────────────
@@ -1051,14 +1062,7 @@ class Editor(QMainWindow):
             except Exception:
                 path = None
         if not path: return
-        with open(path, 'r', encoding='utf-8') as f:
-            self.editor.setHtml(f.read())
-        self.current_file = path
-        self._detail_dir  = self._make_detail_dir(path)
-        self._cur_date_key = None
-        self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
-        self._update_tree()
-        self._remember_file()
+        self._open_path(path)
         self.statusBar().showMessage(f"마지막 작업 파일 열림: {os.path.basename(path)}", 3000)
 
     # ────────────────────────────────────────────────────────────
@@ -1112,6 +1116,7 @@ class Editor(QMainWindow):
         tbtn("↪", lambda: self._cur_editor().redo())
         tb.addSeparator()
         tbtn("📅날짜",             self._insert_date)
+        tbtn("📄새파일\nCtrl+N",   self._new_file, "새 파일 만들기 (열린 파일은 그대로 두고 새 탭으로 열림)")
         tbtn("💾저장\nAlt+S",      self._save_current)
         tbtn("💾저장\nCtrl+S", self._save_current)
         tbtn("📂불러오기\nAlt+O",  self._load_files)
@@ -1231,10 +1236,26 @@ class Editor(QMainWindow):
         left_hdr_lay.addWidget(self.lbl_left_date)
         left_lay.addWidget(left_hdr)
 
+        # 열린 파일 탭 (파일마다 QTextDocument 하나, 에디터 위젯은 하나를 같이 씀)
+        self.doc_tabs = QTabBar()
+        self.doc_tabs.setDocumentMode(True)
+        self.doc_tabs.setExpanding(False)
+        self.doc_tabs.setTabsClosable(True)
+        self.doc_tabs.setMovable(True)
+        self.doc_tabs.setElideMode(Qt.ElideRight)
+        self.doc_tabs.setStyleSheet(
+            "QTabBar{background:#e8eef9;}"
+            "QTabBar::tab{padding:4px 10px;font-size:11px;color:#555;"
+            "border:none;border-right:1px solid #d0d7e2;background:#e8eef9;}"
+            "QTabBar::tab:selected{background:#fff;color:#1a73e8;font-weight:600;}")
+        self.doc_tabs.currentChanged.connect(self._on_doc_tab_changed)
+        self.doc_tabs.tabCloseRequested.connect(self._close_doc_tab)
+        left_lay.addWidget(self.doc_tabs)
+        self._active_tab = None
+        self._tabs, self._tab_seq = {}, 0
+
         self.editor = EditorWidget(self, role='left')
         self.editor.setAcceptRichText(True)
-        self.editor.document().setDefaultFont(QFont("맑은 고딕", 12))
-        DateHighlighter(self.editor.document())
         self.editor.cursorPositionChanged.connect(self._on_left_cursor_changed)
         self.editor.textChanged.connect(self._on_text_changed)
         left_lay.addWidget(self.editor)
@@ -1830,7 +1851,9 @@ class Editor(QMainWindow):
         ]),
         ("파일", [
             ("Ctrl+S / Alt+S", "저장"),
-            ("Alt+O", "파일 열기"),
+            ("Ctrl+N / Alt+N", "새 파일 만들기 (data/이름_main.html, 열린 파일은 닫지 않고 새 탭으로)"),
+            ("Alt+O", "파일 열기 (새 탭으로, 이미 열려 있으면 그 탭으로 이동)"),
+            ("탭 ✕", "파일 탭 닫기 (바뀐 내용이 있으면 저장할지 물어봄)"),
             ("프로그램 시작", "마지막으로 작업하던 파일이 자동으로 열림"),
             ("F1 / ❓ 도움말", "이 도움말"),
         ]),
@@ -1899,6 +1922,11 @@ class Editor(QMainWindow):
             f.write(self.editor.toHtml())
         self.current_file = path
         self._detail_dir  = self._make_detail_dir(path)
+        self.editor.document().setModified(False)
+        tab = self._active_tab
+        if tab is not None:
+            tab['path'] = path; tab['name'] = None
+            self._refresh_tab_label(tab)
         self._remember_file()
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self.statusBar().showMessage(f"저장됨: {os.path.basename(path)}", 3000)
@@ -1941,16 +1969,7 @@ class Editor(QMainWindow):
             QMessageBox.information(self, "불러오기", f"{SAVE_DIR} 에 저장된 파일이 없습니다."); return
         chosen, ok = QInputDialog.getItem(self, "불러오기", "파일 선택:", files, 0, False)
         if not ok: return
-        path = os.path.join(SAVE_DIR, chosen)
-        with open(path, 'r', encoding='utf-8') as f:
-            raw = f.read()
-        self.editor.setHtml(raw)
-        self.current_file = path
-        self._detail_dir  = self._make_detail_dir(path)
-        self._cur_date_key = None
-        self._remember_file()
-        self.setWindowTitle(f"문서 편집기 v2 — {chosen}")
-        self._update_tree()
+        self._open_path(os.path.join(SAVE_DIR, chosen))
         self.statusBar().showMessage(f"불러옴: {chosen}", 3000)
 
     def _load_docx(self):
@@ -1960,11 +1979,7 @@ class Editor(QMainWindow):
             import mammoth
             with open(path, 'rb') as f:
                 result = mammoth.convert_to_html(f)
-            self.editor.setHtml(result.value)
-            self.current_file = None
-            self._detail_dir  = None
-            self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
-            self._update_tree()
+            self._open_html_tab(result.value, None, os.path.basename(path))
         except Exception as e:
             QMessageBox.critical(self, "오류", f"워드 변환 실패:\n{e}")
 
@@ -1984,15 +1999,144 @@ class Editor(QMainWindow):
                 if fl in fn.lower(): found = os.path.join(SAVE_DIR, fn); break
         if not found:
             self.statusBar().showMessage(f"파일 없음: {filename}", 3000); return
-        with open(found, 'r', encoding='utf-8') as f:
+        self._open_path(found)
+
+    # ────────────────────────────────────────────────────────────
+    #  새 파일 / 파일 탭 (기존에 열린 파일은 닫지 않고 탭으로 추가)
+    # ────────────────────────────────────────────────────────────
+    def _new_file(self):
+        default = os.path.basename(self._next_filename())[:-len('_main.html')]
+        name, ok = QInputDialog.getText(self, "새 파일", "새 파일 이름 (확장자 제외):", text=default)
+        if not ok or not name.strip(): return
+        name = re.sub(r'[\\/:*?"<>|]', '_', name.strip())
+        if name.endswith('_main'): name = name[:-len('_main')]
+        main_name = name + '_main.html'
+        path = os.path.join(SAVE_DIR, main_name)
+        if os.path.exists(path):
+            ans = QMessageBox.question(self, "새 파일", f"'{main_name}' 이 이미 있습니다.\n그 파일을 탭으로 열까요?",
+                                       QMessageBox.Yes | QMessageBox.No)
+            if ans == QMessageBox.Yes: self._open_path(path)
+            return
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(self._make_doc().toHtml())
+        except Exception as ex:
+            QMessageBox.critical(self, "새 파일", f"파일을 만들 수 없습니다:\n{ex}"); return
+        self._open_path(path)
+        self.editor.setFocus()
+        self.statusBar().showMessage(f"새 파일: {main_name}", 3000)
+
+    def _make_doc(self, html=None):
+        doc = QTextDocument(self)
+        doc.setDefaultFont(QFont("맑은 고딕", 12))
+        DateHighlighter(doc)
+        if html is not None: doc.setHtml(html)
+        doc.setModified(False)
+        return doc
+
+    def _tab_label(self, tab):
+        name = tab['name'] or (os.path.basename(tab['path']) if tab['path'] else "새 문서")
+        if name.endswith('_main.html'): name = name[:-len('_main.html')]
+        return ("● " if tab['doc'].isModified() else "") + name
+
+    def _tab_at(self, i):
+        return self._tabs.get(self.doc_tabs.tabData(i)) if i >= 0 else None
+
+    def _tab_index(self, tab):
+        for i in range(self.doc_tabs.count()):
+            if self._tab_at(i) is tab: return i
+        return -1
+
+    def _refresh_tab_label(self, tab):
+        i = self._tab_index(tab)
+        if i >= 0:
+            self.doc_tabs.setTabText(i, self._tab_label(tab))
+            self.doc_tabs.setTabToolTip(i, tab['path'] or tab['name'] or "저장 안 된 새 문서")
+
+    def _add_doc_tab(self, doc, path, name=None):
+        tab = {'doc': doc, 'path': path, 'name': name, 'pos': 0, 'scroll': 0}
+        doc.modificationChanged.connect(lambda _m, t=tab: self._refresh_tab_label(t))
+        i = self.doc_tabs.addTab(self._tab_label(tab))
+        self._tab_seq += 1
+        self._tabs[self._tab_seq] = tab   # tabData 에 dict 를 넣으면 꺼낼 때 사본이 나와서 번호만 넣음
+        self.doc_tabs.setTabData(i, self._tab_seq)
+        self._refresh_tab_label(tab)
+        if self.doc_tabs.currentIndex() == i: self._on_doc_tab_changed(i)   # 첫 탭은 currentChanged 가 먼저 옴
+        else: self.doc_tabs.setCurrentIndex(i)
+        return tab
+
+    def _open_html_tab(self, html, path, name=None):
+        """현재 탭이 손대지 않은 빈 새 문서면 그 탭에, 아니면 새 탭에 연다 (열린 파일은 그대로)"""
+        cur = self._active_tab
+        if cur is not None and cur['path'] is None and cur['name'] is None \
+                and not cur['doc'].isModified() and cur['doc'].isEmpty():
+            cur['doc'].setHtml(html); cur['doc'].setModified(False)
+            cur['path'], cur['name'] = path, name
+            self._refresh_tab_label(cur)
+            self._active_tab = None
+            self._on_doc_tab_changed(self.doc_tabs.currentIndex())
+        else:
+            self._add_doc_tab(self._make_doc(html), path, name)
+
+    def _open_path(self, path):
+        """파일을 탭으로 열기. 이미 열려 있으면 그 탭으로 이동만."""
+        ap = os.path.abspath(path)
+        for i in range(self.doc_tabs.count()):
+            t = self._tab_at(i)
+            if t['path'] and os.path.abspath(t['path']) == ap:
+                self.doc_tabs.setCurrentIndex(i); return
+        with open(path, 'r', encoding='utf-8') as f:
             raw = f.read()
-        self.editor.setHtml(raw)
-        self.current_file = found
-        self._detail_dir  = self._make_detail_dir(found)
-        self._remember_file()
+        self._open_html_tab(raw, path)
+
+    def _on_doc_tab_changed(self, i):
+        tab = self._tab_at(i)
+        if tab is None or tab is self._active_tab: return
+        prev = self._active_tab
+        if prev is not None and self.editor.document() is prev['doc']:
+            prev['pos'] = self.editor.textCursor().position()
+            prev['scroll'] = self.editor.verticalScrollBar().value()
+        self._active_tab = tab
+        self.detail_panel.reset()
+        self.editor.setDocument(tab['doc'])
+        c = self.editor.textCursor()
+        c.setPosition(min(tab['pos'], max(0, tab['doc'].characterCount() - 1)))
+        self.editor.setTextCursor(c)
+        self.editor.verticalScrollBar().setValue(tab['scroll'])
+        self.current_file  = tab['path']
+        self._detail_dir   = self._make_detail_dir(tab['path']) if tab['path'] else None
         self._cur_date_key = None
-        self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(found)}")
+        self.lbl_left_date.setText("")
+        title = os.path.basename(tab['path']) if tab['path'] else (tab['name'] or "새 문서")
+        self.setWindowTitle(f"문서 편집기 v2 — {title}")
+        self._remember_file()
         self._update_tree()
+
+    def _save_tab(self, tab):
+        """탭 하나 저장. 저장되면 True"""
+        if tab['path']:
+            with open(tab['path'], 'w', encoding='utf-8') as f:
+                f.write(tab['doc'].toHtml())
+            tab['doc'].setModified(False)
+            return True
+        self.doc_tabs.setCurrentIndex(self._tab_index(tab))   # 이름 없는 문서 → 이름 묻기
+        self._save_new()
+        return not tab['doc'].isModified()
+
+    def _close_doc_tab(self, i):
+        tab = self._tab_at(i)
+        if tab['doc'].isModified():
+            ans = QMessageBox.question(self, "탭 닫기", f"'{self._tab_label(tab).lstrip('● ')}' 의 바뀐 내용을 저장할까요?",
+                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if ans == QMessageBox.Cancel: return
+            if ans == QMessageBox.Save and not self._save_tab(tab): return
+            i = self._tab_index(tab)
+        if self.doc_tabs.count() == 1:
+            self._add_doc_tab(self._make_doc(), None)   # 마지막 탭이면 빈 문서를 하나 남김
+            i = self._tab_index(tab)
+        self.doc_tabs.removeTab(i)   # 현재 탭이었으면 currentChanged → 다른 탭으로 전환
+        self._tabs = {k: v for k, v in self._tabs.items() if v is not tab}
+        tab['doc'].deleteLater()
 
     # ────────────────────────────────────────────────────────────
     #  백업
@@ -2489,6 +2633,8 @@ class Editor(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+F"),self).activated.connect(self._compound_search)
         QShortcut(QKeySequence("Ctrl+Alt+F"),self).activated.connect(self._compound_search)  # 예전 키
         QShortcut(QKeySequence("Alt+O"),     self).activated.connect(self._load_files)
+        QShortcut(QKeySequence("Ctrl+N"),    self).activated.connect(self._new_file)
+        QShortcut(QKeySequence("Alt+N"),     self).activated.connect(self._new_file)
         QShortcut(QKeySequence("Alt+S"),     self).activated.connect(self._save_current)
         QShortcut(QKeySequence("Ctrl+S"),    self).activated.connect(self._save_current)
 
@@ -2511,6 +2657,16 @@ class Editor(QMainWindow):
     #  종료 시 세부기록 저장
     # ────────────────────────────────────────────────────────────
     def closeEvent(self, e):
+        unsaved = [self._tab_at(i) for i in range(self.doc_tabs.count())
+                   if self._tab_at(i)['doc'].isModified()]
+        if unsaved:
+            names = "\n".join("  · " + self._tab_label(t).lstrip('● ') for t in unsaved)
+            ans = QMessageBox.question(self, "종료", f"저장 안 된 파일이 있습니다:\n{names}\n\n저장할까요?",
+                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+            if ans == QMessageBox.Cancel: e.ignore(); return
+            if ans == QMessageBox.Save:
+                for t in unsaved:
+                    if not self._save_tab(t): e.ignore(); return
         self.detail_panel.save_current(silent=True)
         self._remember_file()
         super().closeEvent(e)
