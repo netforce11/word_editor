@@ -811,7 +811,14 @@ class CompoundSearchDialog(QDialog):
         self.chk_all_dates.stateChanged.connect(self._toggle_date_range)
         date_row.addWidget(self.cmb_from); date_row.addWidget(QLabel("~"))
         date_row.addWidget(self.cmb_to); date_row.addSpacing(12)
-        date_row.addWidget(self.chk_all_dates); date_row.addStretch()
+        date_row.addWidget(self.chk_all_dates)
+        # 날짜 헤더(/MM.DD 요일/) 밖의 줄까지 전부 검색: 날짜 없는 줄은 "Line N" 으로 표시
+        self.chk_no_date = QCheckBox("날짜 구분 없이 검색")
+        self.chk_no_date.setToolTip("날짜 범위와 상관없이 문서 전체 줄을 검색합니다.\n"
+                                    "날짜 섹션 밖의 줄은 날짜 대신 줄 번호(Line N)로 표시됩니다.")
+        self.chk_no_date.stateChanged.connect(self._toggle_date_range)
+        date_row.addSpacing(8); date_row.addWidget(self.chk_no_date)
+        date_row.addStretch()
         date_w = QWidget(); date_w.setLayout(date_row)
         fl.addRow("날짜 범위:", date_w)
         kw_row = QHBoxLayout()
@@ -883,8 +890,8 @@ class CompoundSearchDialog(QDialog):
             self.cmb_from.setCurrentIndex(0)
             self.cmb_to.setCurrentIndex(len(self._all_keys)-1)
 
-    def _toggle_date_range(self, state):
-        enabled = not bool(state)
+    def _toggle_date_range(self, _state=None):
+        enabled = not (self.chk_all_dates.isChecked() or self.chk_no_date.isChecked())
         self.cmb_from.setEnabled(enabled); self.cmb_to.setEnabled(enabled)
 
     def _run_search(self):
@@ -905,38 +912,42 @@ class CompoundSearchDialog(QDialog):
             selected_keys = set(self._all_keys[fi:ti+1])
         keywords = [k.strip() for k in keyword.split(',') if k.strip()]
         lines = text.split('\n')
+        no_date = self.chk_no_date.isChecked()
+        # 검색 대상 줄: (날짜키 또는 None, 줄번호, 줄내용)
+        # 날짜 구분 없이: 문서 순서대로 모든 줄 / 기본: 날짜 순서로 선택된 날짜 섹션 줄만
+        targets = []
         section_lines = {}
         cur_key = None
         for ln, line in enumerate(lines, start=1):
             m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
             if m: cur_key = m.group(1).strip()
             elif line.strip() == '/===/': cur_key = None
-            elif cur_key and cur_key in selected_keys and line.strip():
-                section_lines.setdefault(cur_key, []).append((ln, line))
+            elif not line.strip(): continue
+            elif no_date:
+                targets.append((cur_key, ln, line))
+            elif cur_key and cur_key in selected_keys:
+                section_lines.setdefault(cur_key, []).append((cur_key, ln, line))
+            if no_date and m:   # 날짜 헤더 줄 자체도 검색 대상 (그 날짜로 표시)
+                targets.append((cur_key, ln, line))
+        if not no_date:
+            for dk in self._all_keys:
+                if dk in selected_keys: targets.extend(section_lines.get(dk, ()))
         self._results = []
         # 줄 시작 위치를 한 번만 계산 (예전엔 결과마다 lines[:ln-1] 리스트를 새로 만들어 합산)
         starts, acc = [], 0
         for l in lines:
             starts.append(acc); acc += len(l) + 1
-        for dk in self._all_keys:
-            if dk not in selected_keys: continue
-            for ln, line_text in section_lines.get(dk, []):
-                check = line_text if case else line_text.lower()
-                matched = []
-                all_match = True
-                for kw in keywords:
-                    kw_c = kw if case else kw.lower()
-                    if kw_c in check: matched.append(kw)
-                    else: all_match = False; break
-                if all_match:
-                    # 첫 검색어가 나온 자리로 이동 + 그 글자를 선택 (못 찾으면 줄 처음)
-                    kw0 = keywords[0] if case else keywords[0].lower()
-                    off = max(check.find(kw0), 0)
-                    char_pos = starts[ln-1] + off
-                    self._results.append((dk, ln, line_text.strip()[:80], ', '.join(matched),
-                                          char_pos, len(keywords[0])))
-        self._last_query = (keyword, case, self.chk_all_dates.isChecked(),
-                            self.cmb_from.currentText(), self.cmb_to.currentText())
+        kws = keywords if case else [k.lower() for k in keywords]
+        for dk, ln, line_text in targets:
+            check = line_text if case else line_text.lower()
+            if all(k in check for k in kws):
+                # 첫 검색어가 나온 자리로 이동 + 그 글자를 선택 (못 찾으면 줄 처음)
+                off = max(check.find(kws[0]), 0)
+                char_pos = starts[ln-1] + off
+                label = dk if dk else f"Line {ln}"   # 날짜 없는 줄은 줄 번호로 표시
+                self._results.append((label, ln, line_text.strip()[:80], ', '.join(keywords),
+                                      char_pos, len(keywords[0])))
+        self._last_query = self._cur_query()
         self._populate_table()
 
     def _populate_table(self):
@@ -946,7 +957,8 @@ class CompoundSearchDialog(QDialog):
         self.table.blockSignals(True)   # 채우는 동안 currentCellChanged 로 본문이 움직이지 않게
         for i, (dk, ln, preview, matched_kw, char_pos, _n) in enumerate(self._results):
             self.table.insertRow(i)
-            di = QTableWidgetItem(dk); di.setForeground(QColor("#1a73e8"))
+            di = QTableWidgetItem(dk)
+            di.setForeground(QColor("#1a73e8" if not dk.startswith("Line ") else "#6a1b9a"))
             f = di.font(); f.setBold(True); di.setFont(f)
             li = QTableWidgetItem(str(ln)); li.setTextAlignment(Qt.AlignCenter)
             pi = QTableWidgetItem(preview); pi.setData(Qt.UserRole, char_pos)
@@ -960,7 +972,7 @@ class CompoundSearchDialog(QDialog):
     # ── 키보드 탐색 (Ctrl+F 검색과 같은 방식) ──────────────────────
     def _cur_query(self):
         return (self.inp_keyword.text().strip(), self.chk_case.isChecked(),
-                self.chk_all_dates.isChecked(),
+                self.chk_all_dates.isChecked(), self.chk_no_date.isChecked(),
                 self.cmb_from.currentText(), self.cmb_to.currentText())
 
     def _keyword_enter(self):
