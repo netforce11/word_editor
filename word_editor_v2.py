@@ -348,11 +348,12 @@ class SnippetDialog(QDialog):
 #  Compound Search Dialog
 # ────────────────────────────────────────────────────────────────
 class CompoundSearchDialog(QDialog):
-    def __init__(self, parent, get_text_fn, parse_dates_fn, scroll_to_fn):
+    def __init__(self, parent, get_text_fn, parse_dates_fn, scroll_to_fn, highlight_fn=None):
         super().__init__(parent)
         self.get_text    = get_text_fn
         self.parse_dates = parse_dates_fn
         self.scroll_to   = scroll_to_fn
+        self.highlight_fn = highlight_fn
         self.setWindowTitle("🔍 복합 검색")
         self.setMinimumSize(720, 500)
         self.resize(800, 560)
@@ -418,6 +419,7 @@ class CompoundSearchDialog(QDialog):
             "QHeaderView::section{background:#f5f5f5;border:none;border-bottom:1px solid #ddd;"
             "padding:6px 8px;font-weight:600;font-size:12px;}")
         self.table.itemDoubleClicked.connect(self._jump_to_result)
+        self.table.itemClicked.connect(self._jump_to_result)
         root.addWidget(self.table)
         bottom_row = QHBoxLayout()
         btn_jump = QPushButton("→ 본문으로 이동"); btn_jump.clicked.connect(self._jump_to_selected)
@@ -503,7 +505,20 @@ class CompoundSearchDialog(QDialog):
 
     def _jump_to_result(self, item):
         pos = item.data(Qt.UserRole)
-        if pos is not None: self.scroll_to(pos)
+        if pos is None:
+            # 클릭한 셀에 pos가 없으면 같은 행의 0번 열에서 가져옴
+            row = self.table.row(item)
+            pos_item = self.table.item(row, 0)
+            if pos_item:
+                pos = pos_item.data(Qt.UserRole)
+        if pos is not None:
+            self.scroll_to(pos)
+            if self.highlight_fn:
+                # 매칭 키워드로 하이라이트
+                row = self.table.row(item)
+                kw_item = self.table.item(row, 3)
+                keywords = kw_item.text() if kw_item else ""
+                self.highlight_fn(pos, keywords)
 
     def _jump_to_selected(self):
         row = self.table.currentRow()
@@ -1268,6 +1283,45 @@ class Editor(QMainWindow):
         self.editor.setTextCursor(cursor)
         self.editor.ensureCursorVisible()
 
+    def _highlight_search_result(self, char_pos: int, keywords: str):
+        """복합 검색 결과 클릭 시 해당 위치의 키워드를 노란 배경으로 하이라이트, 2초 후 해제."""
+        doc = self.editor.document()
+        # 기존 하이라이트 해제
+        self._clear_search_highlight()
+        # 하이라이트 포맷
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor("#FFE57F"))
+        fmt.setForeground(QColor("#000000"))
+        kws = [k.strip() for k in keywords.split(",") if k.strip()]
+        extra = []
+        full_text = doc.toPlainText()
+        for kw in kws:
+            start = 0
+            lo = kw.lower()
+            ft_lo = full_text.lower()
+            while True:
+                idx = ft_lo.find(lo, start)
+                if idx == -1:
+                    break
+                sel = QTextEdit.ExtraSelection()
+                c = QTextCursor(doc)
+                c.setPosition(idx)
+                c.setPosition(idx + len(kw), QTextCursor.KeepAnchor)
+                sel.cursor = c
+                sel.format = fmt
+                extra.append(sel)
+                start = idx + len(kw)
+        self.editor.setExtraSelections(extra)
+        # 2초 후 자동 해제
+        if not hasattr(self, '_hl_timer'):
+            self._hl_timer = QTimer(self)
+            self._hl_timer.setSingleShot(True)
+            self._hl_timer.timeout.connect(self._clear_search_highlight)
+        self._hl_timer.start(2000)
+
+    def _clear_search_highlight(self):
+        self.editor.setExtraSelections([])
+
     # ────────────────────────────────────────────────────────────
     #  캘린더
     # ────────────────────────────────────────────────────────────
@@ -1348,6 +1402,7 @@ class Editor(QMainWindow):
             get_text_fn   = lambda: self.editor.toPlainText(),
             parse_dates_fn= self._parse_dates,
             scroll_to_fn  = self._scroll_to_pos,
+            highlight_fn  = self._highlight_search_result,
         )
         dlg.show()
 
