@@ -16,6 +16,8 @@ SAVE_DIR     = os.path.join(BASE_DIR, "data")
 BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
 SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
 LAST_FILE    = os.path.join(BASE_DIR, "_last_file.json")   # 마지막 작업 파일 (시작 시 자동 열기)
+SEARCH_FILES = os.path.join(BASE_DIR, "_search_files.json") # 복합 검색 추가 파일 목록 (경로 + 체크)
+MAX_EXTRA_FILES = 4
 os.makedirs(SAVE_DIR,   exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
@@ -783,9 +785,14 @@ class SnippetDialog(QDialog):
 #  Compound Search Dialog
 # ────────────────────────────────────────────────────────────────
 class CompoundSearchDialog(QDialog):
-    def __init__(self, parent, get_text_fn, parse_dates_fn, scroll_to_fn):
+    def __init__(self, parent, get_text_fn, parse_dates_fn, scroll_to_fn,
+                 get_doc_fn, activate_doc_fn, open_path_fn):
         super().__init__(parent)
         self.get_text    = get_text_fn
+        self.get_doc     = get_doc_fn        # 지금 편집기에 보이는 QTextDocument
+        self.activate_doc= activate_doc_fn   # 그 문서 탭으로 전환 (닫혔으면 False)
+        self.open_path   = open_path_fn      # 추가 파일을 탭으로 열기 (실패하면 False)
+        self._main_doc   = None
         self.parse_dates = parse_dates_fn
         self.scroll_to   = scroll_to_fn
         self.setWindowTitle("🔍 복합 검색")
@@ -832,6 +839,13 @@ class CompoundSearchDialog(QDialog):
         kw_row.addWidget(self.chk_case); kw_row.addStretch()
         kw_w = QWidget(); kw_w.setLayout(kw_row)
         fl.addRow("검색어:", kw_w)
+        # 함께 검색할 다른 파일 (최대 4개). 목록은 저장해 두고 다음에 자동으로 다시 보여줌.
+        # 파일 내용은 검색할 때만 한 개씩 읽고 바로 버림 → 열어 두는 메모리 없음
+        self._extra = self._load_extra_list()          # [{'path':..., 'on':bool}, ...]
+        self._extra_row = QHBoxLayout(); self._extra_row.setContentsMargins(0, 0, 0, 0)
+        extra_w = QWidget(); extra_w.setLayout(self._extra_row)
+        fl.addRow("추가 파일:", extra_w)
+        self._rebuild_extra_row()
         root.addWidget(cond_box)
         btn_row = QHBoxLayout()
         btn_search = QPushButton("🔍 검색")
@@ -846,22 +860,26 @@ class CompoundSearchDialog(QDialog):
         btn_row.addWidget(btn_search); btn_row.addSpacing(12)
         btn_row.addWidget(self.lbl_count); btn_row.addStretch()
         root.addLayout(btn_row)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["날짜","줄번호","내용 미리보기","매칭 키워드"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["날짜","줄번호","내용 미리보기","매칭 키워드","파일"])
+        hh = self.table.horizontalHeader()
+        for c, mode in enumerate((QHeaderView.ResizeToContents, QHeaderView.ResizeToContents,
+                                  QHeaderView.Stretch, QHeaderView.ResizeToContents,
+                                  QHeaderView.Interactive)):
+            hh.setSectionResizeMode(c, mode)
+        self.table.setColumnWidth(4, 140)   # 긴 파일명은 … 로 줄임 (마우스를 올리면 전체 경로)
+        self.table.setColumnHidden(4, True)   # 추가 파일을 함께 검색했을 때만 보임
+        self.table.verticalHeader().setDefaultSectionSize(34)   # 글씨를 키운 만큼 행 높이도
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setStyleSheet(
-            "QTableWidget{border:1px solid #ddd;border-radius:6px;font-size:12px;}"
+            "QTableWidget{border:1px solid #ddd;border-radius:6px;font-size:14px;}"
             "QTableWidget::item{padding:6px 8px;}"
             "QTableWidget::item:selected{background:#e8f0fe;color:#1a73e8;}"
             "QHeaderView::section{background:#f5f5f5;border:none;border-bottom:1px solid #ddd;"
-            "padding:6px 8px;font-weight:600;font-size:12px;}")
+            "padding:6px 8px;font-weight:600;font-size:14px;}")
         self.table.itemDoubleClicked.connect(self._jump_to_result)
         # ↑/↓/PgUp/PgDn/Home/End 로 행이 바뀌면 본문 이동 + 노란 줄 강조 (Ctrl+F 목록과 같음)
         self.table.currentCellChanged.connect(
@@ -894,30 +912,92 @@ class CompoundSearchDialog(QDialog):
         enabled = not (self.chk_all_dates.isChecked() or self.chk_no_date.isChecked())
         self.cmb_from.setEnabled(enabled); self.cmb_to.setEnabled(enabled)
 
-    def _run_search(self):
-        keyword = self.inp_keyword.text().strip()
-        if not keyword:
-            QMessageBox.warning(self, "검색어 없음", "검색어를 입력해 주세요."); return
-        text  = self.get_text()
-        dates = self.parse_dates(text)
-        case  = self.chk_case.isChecked()
-        if self.chk_all_dates.isChecked() or not self._all_keys:
-            selected_keys = set(self._all_keys)
-        else:
-            from_key = self.cmb_from.currentText()
-            to_key   = self.cmb_to.currentText()
-            fi = self._all_keys.index(from_key) if from_key in self._all_keys else 0
-            ti = self._all_keys.index(to_key)   if to_key   in self._all_keys else len(self._all_keys)-1
-            if fi > ti: fi, ti = ti, fi
-            selected_keys = set(self._all_keys[fi:ti+1])
-        keywords = [k.strip() for k in keyword.split(',') if k.strip()]
-        lines = text.split('\n')
-        no_date = self.chk_no_date.isChecked()
-        # 검색 대상 줄: (날짜키 또는 None, 줄번호, 줄내용)
-        # 날짜 구분 없이: 문서 순서대로 모든 줄 / 기본: 날짜 순서로 선택된 날짜 섹션 줄만
-        targets = []
-        section_lines = {}
-        cur_key = None
+    # ── 추가 파일 (함께 검색) ─────────────────────────────────────
+    @staticmethod
+    def _load_extra_list():
+        try:
+            with open(SEARCH_FILES, encoding='utf-8') as f:
+                items = json.load(f)
+            return [{'path': str(d['path']), 'on': bool(d.get('on', True))}
+                    for d in items if isinstance(d, dict) and d.get('path')][:MAX_EXTRA_FILES]
+        except Exception:
+            return []
+
+    def _save_extra_list(self):
+        try:
+            with open(SEARCH_FILES, 'w', encoding='utf-8') as f:
+                json.dump(self._extra, f, ensure_ascii=False)
+        except Exception: pass
+
+    def _rebuild_extra_row(self):
+        lay = self._extra_row
+        while lay.count():
+            it = lay.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        for i, d in enumerate(self._extra):
+            exists = os.path.exists(d['path'])
+            name = os.path.basename(d['path'])
+            if len(name) > 22: name = name[:20] + "…"
+            chk = QCheckBox(name + ("" if exists else " (없음)"))
+            chk.setChecked(d['on'] and exists); chk.setEnabled(exists)
+            chk.setToolTip(d['path'] + "\n체크: 함께 검색 · 해제: 현재 파일만")
+            chk.toggled.connect(lambda on, i=i: self._set_extra_on(i, on))
+            rm = QToolButton(); rm.setText("✕"); rm.setAutoRaise(True)
+            rm.setToolTip("목록에서 빼기"); rm.clicked.connect(lambda _=False, i=i: self._remove_extra(i))
+            lay.addWidget(chk); lay.addWidget(rm); lay.addSpacing(6)
+        btn = QPushButton(f"📂 파일 추가 ({len(self._extra)}/{MAX_EXTRA_FILES})")
+        btn.setAutoDefault(False)
+        btn.setEnabled(len(self._extra) < MAX_EXTRA_FILES)
+        btn.clicked.connect(self._add_extra_files)
+        lay.addWidget(btn); lay.addStretch()
+
+    def _set_extra_on(self, i, on):
+        if 0 <= i < len(self._extra):
+            self._extra[i]['on'] = on; self._save_extra_list()
+
+    def _remove_extra(self, i):
+        if 0 <= i < len(self._extra):
+            del self._extra[i]; self._save_extra_list(); self._rebuild_extra_row()
+
+    def _add_extra_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "함께 검색할 파일 (최대 %d개)" % MAX_EXTRA_FILES, SAVE_DIR,
+            "문서 파일 (*.html *.htm *.txt);;모든 파일 (*)")
+        have = {os.path.abspath(d['path']) for d in self._extra}
+        skipped = 0
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap in have: continue
+            if len(self._extra) >= MAX_EXTRA_FILES: skipped += 1; continue
+            self._extra.append({'path': ap, 'on': True}); have.add(ap)
+        if skipped:
+            QMessageBox.information(self, "파일 추가", f"최대 {MAX_EXTRA_FILES}개까지만 추가됩니다. ({skipped}개 제외)")
+        self._save_extra_list(); self._rebuild_extra_row()
+
+    def _active_extra(self):
+        return [d['path'] for d in self._extra if d['on'] and os.path.exists(d['path'])]
+
+    @staticmethod
+    def _read_text(path):
+        """검색용으로 파일 글자만 읽기 (HTML 이면 태그·이미지 제거). 호출한 쪽이 다 쓰면 버림."""
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            raw = f.read()
+        if path.lower().endswith(('.html', '.htm')) or raw.lstrip()[:15].lower().startswith(('<!doctype', '<html')):
+            return html_to_text(raw)
+        return raw
+
+    @staticmethod
+    def _md(key):
+        """'MM.DD 요일' → MMDD 정수 (날짜 정렬·범위 비교용)"""
+        mmdd = key.split(' ')[0].split('.')
+        return int(mmdd[0]) * 100 + int(mmdd[1])
+
+    @classmethod
+    def _collect_targets(cls, lines, no_date, key_ok):
+        """검색 대상 줄 [(날짜키 또는 None, 줄번호, 줄내용)].
+        날짜 구분 없이(또는 날짜 헤더가 없는 파일): 문서 순서대로 모든 줄 /
+        기본: key_ok 를 통과한 날짜 섹션의 줄만, 날짜 순서로"""
+        targets, section_lines, cur_key = [], {}, None
         for ln, line in enumerate(lines, start=1):
             m = re.match(r'^/(\d{2}\.\d{2}\s+[가-힣]+요일)/', line)
             if m: cur_key = m.group(1).strip()
@@ -925,28 +1005,77 @@ class CompoundSearchDialog(QDialog):
             elif not line.strip(): continue
             elif no_date:
                 targets.append((cur_key, ln, line))
-            elif cur_key and cur_key in selected_keys:
+            elif cur_key and key_ok(cur_key):
                 section_lines.setdefault(cur_key, []).append((cur_key, ln, line))
             if no_date and m:   # 날짜 헤더 줄 자체도 검색 대상 (그 날짜로 표시)
                 targets.append((cur_key, ln, line))
         if not no_date:
-            for dk in self._all_keys:
-                if dk in selected_keys: targets.extend(section_lines.get(dk, ()))
+            for dk in sorted(section_lines, key=cls._md):
+                targets.extend(section_lines[dk])
+        return targets
+
+    @staticmethod
+    def _match(targets, kws, case, keywords, starts, src, out):
+        """targets 중 모든 검색어가 들어 있는 줄을 out 에 추가.
+        현재 파일(src=None): pos = 문서 전체 위치 / 추가 파일: pos = 줄 안 위치 (열 때 다시 계산)"""
+        kw_text = ', '.join(keywords)
+        for dk, ln, line_text in targets:
+            check = line_text if case else line_text.lower()
+            if all(k in check for k in kws):
+                off = max(check.find(kws[0]), 0)   # 첫 검색어 자리 (못 찾으면 줄 처음)
+                pos = starts[ln-1] + off if starts is not None else off
+                label = dk if dk else f"Line {ln}"   # 날짜 없는 줄은 줄 번호로 표시
+                out.append((label, ln, line_text.strip()[:80], kw_text, pos, len(keywords[0]), src))
+
+    def _run_search(self):
+        keyword = self.inp_keyword.text().strip()
+        if not keyword:
+            QMessageBox.warning(self, "검색어 없음", "검색어를 입력해 주세요."); return
+        text  = self.get_text()
+        case  = self.chk_case.isChecked()
+        if self.chk_all_dates.isChecked() or not self._all_keys:
+            key_ok = lambda k: True
+        else:
+            lo, hi = self._md(self.cmb_from.currentText() or self._all_keys[0]), \
+                     self._md(self.cmb_to.currentText() or self._all_keys[-1])
+            if lo > hi: lo, hi = hi, lo
+            key_ok = lambda k, lo=lo, hi=hi: lo <= self._md(k) <= hi
+        keywords = [k.strip() for k in keyword.split(',') if k.strip()]
+        kws = keywords if case else [k.lower() for k in keywords]
+        no_date = self.chk_no_date.isChecked()
         self._results = []
+        # ① 현재 파일
+        lines = text.split('\n'); del text
         # 줄 시작 위치를 한 번만 계산 (예전엔 결과마다 lines[:ln-1] 리스트를 새로 만들어 합산)
         starts, acc = [], 0
         for l in lines:
             starts.append(acc); acc += len(l) + 1
-        kws = keywords if case else [k.lower() for k in keywords]
-        for dk, ln, line_text in targets:
-            check = line_text if case else line_text.lower()
-            if all(k in check for k in kws):
-                # 첫 검색어가 나온 자리로 이동 + 그 글자를 선택 (못 찾으면 줄 처음)
-                off = max(check.find(kws[0]), 0)
-                char_pos = starts[ln-1] + off
-                label = dk if dk else f"Line {ln}"   # 날짜 없는 줄은 줄 번호로 표시
-                self._results.append((label, ln, line_text.strip()[:80], ', '.join(keywords),
-                                      char_pos, len(keywords[0])))
+        self._main_doc = self.get_doc()
+        # 날짜 헤더가 하나도 없는 문서는 자동으로 "날짜 구분 없이"처럼 (추가 파일과 같은 규칙)
+        main_nd = no_date or not any(DATE_PATTERN.match(l) for l in lines)
+        self._match(self._collect_targets(lines, main_nd, key_ok), kws, case, keywords,
+                    starts, None, self._results)
+        del lines, starts
+        # ② 추가 파일: 한 개씩 읽어 검색하고 바로 버림 (메모리에 동시에 올려 두지 않음)
+        # 지금 보고 있는 파일이 추가 목록에도 있으면 두 번 나오지 않게 뺌
+        cur = getattr(self.parent(), 'current_file', None)
+        cur = os.path.abspath(cur) if cur else None
+        extra = [p for p in self._active_extra() if os.path.abspath(p) != cur]
+        errors = []
+        for path in extra:
+            try:
+                ftext = self._read_text(path)
+            except Exception as e:
+                errors.append(f"{os.path.basename(path)}: {e}"); continue
+            flines = ftext.split('\n'); del ftext
+            has_dates = any(DATE_PATTERN.match(l) for l in flines)
+            # 날짜 헤더가 없는 파일은 "날짜 구분 없이"처럼 모든 줄을 Line N 으로
+            self._match(self._collect_targets(flines, no_date or not has_dates, key_ok),
+                        kws, case, keywords, None, path, self._results)
+            del flines
+        self.table.setColumnHidden(4, not extra)
+        if errors:
+            QMessageBox.warning(self, "추가 파일 읽기 실패", "\n".join(errors))
         self._last_query = self._cur_query()
         self._populate_table()
 
@@ -955,7 +1084,8 @@ class CompoundSearchDialog(QDialog):
         count = len(self._results)
         self.lbl_count.setText(f"총 <b>{count}</b>건" if count else "결과 없음")
         self.table.blockSignals(True)   # 채우는 동안 currentCellChanged 로 본문이 움직이지 않게
-        for i, (dk, ln, preview, matched_kw, char_pos, _n) in enumerate(self._results):
+        main_name = "현재 파일"
+        for i, (dk, ln, preview, matched_kw, char_pos, _n, src) in enumerate(self._results):
             self.table.insertRow(i)
             di = QTableWidgetItem(dk)
             di.setForeground(QColor("#1a73e8" if not dk.startswith("Line ") else "#6a1b9a"))
@@ -963,9 +1093,12 @@ class CompoundSearchDialog(QDialog):
             li = QTableWidgetItem(str(ln)); li.setTextAlignment(Qt.AlignCenter)
             pi = QTableWidgetItem(preview); pi.setData(Qt.UserRole, char_pos)
             ki = QTableWidgetItem(matched_kw); ki.setForeground(QColor("#e53935"))
+            fi = QTableWidgetItem(os.path.basename(src) if src else main_name)
+            fi.setForeground(QColor("#00796b" if src else "#888"))
+            fi.setToolTip(src or "검색할 때 보고 있던 문서")
             di.setData(Qt.UserRole, char_pos)
             self.table.setItem(i,0,di); self.table.setItem(i,1,li)
-            self.table.setItem(i,2,pi); self.table.setItem(i,3,ki)
+            self.table.setItem(i,2,pi); self.table.setItem(i,3,ki); self.table.setItem(i,4,fi)
         self.table.setCurrentCell(-1, -1)
         self.table.blockSignals(False)
 
@@ -973,7 +1106,8 @@ class CompoundSearchDialog(QDialog):
     def _cur_query(self):
         return (self.inp_keyword.text().strip(), self.chk_case.isChecked(),
                 self.chk_all_dates.isChecked(), self.chk_no_date.isChecked(),
-                self.cmb_from.currentText(), self.cmb_to.currentText())
+                self.cmb_from.currentText(), self.cmb_to.currentText(),
+                tuple(self._active_extra()))
 
     def _keyword_enter(self):
         """검색어 칸 Enter: 조건이 바뀌었으면 새로 검색 후 첫 결과, 같으면 다음 결과"""
@@ -1008,8 +1142,24 @@ class CompoundSearchDialog(QDialog):
 
     def _jump_row(self, row):
         if not (0 <= row < len(self._results)): return
-        _dk, _ln, _p, _kw, pos, n = self._results[row]
+        _dk, ln, _p, _kw, pos, n, src = self._results[row]
         self.table.scrollToItem(self.table.item(row, 0))
+        if src:
+            # 추가 파일: 탭으로 열고(이미 열려 있으면 그 탭으로) 줄 번호로 위치를 다시 계산
+            if not self.open_path(src): return
+            lines = self.get_text().split('\n')
+            if ln - 1 < len(lines):
+                line = lines[ln - 1]
+                kw = _kw.split(', ')[0]
+                off = (line if self.chk_case.isChecked() else line.lower()).find(
+                    kw if self.chk_case.isChecked() else kw.lower())
+                pos = sum(len(l) + 1 for l in lines[:ln - 1]) + max(off, 0)
+            else:
+                pos = 0
+            del lines
+        else:
+            # 현재 파일 결과: 다른 탭으로 옮겨 갔으면 검색했던 문서 탭으로 돌아감
+            if not self.activate_doc(self._main_doc): return
         self.scroll_to(pos, n)
         self.lbl_count.setText(f"<b>{row + 1}</b> / {len(self._results)}건")
 
@@ -2582,10 +2732,41 @@ class Editor(QMainWindow):
             get_text_fn   = lambda: self.editor.toPlainText(),
             parse_dates_fn= self._parse_dates,
             scroll_to_fn  = self._jump_highlight,
+            get_doc_fn    = lambda: self.editor.document(),
+            activate_doc_fn = self._activate_doc,
+            open_path_fn  = self._open_path_safe,
         )
         # 모달이 아니라서 닫혀도 부모(self) 아래 남아 있었음 → 닫으면 결과 표와 함께 해제
         dlg.setAttribute(Qt.WA_DeleteOnClose)
         dlg.show()
+
+    def _activate_doc(self, doc):
+        """doc 을 가진 탭으로 전환. 그 탭이 닫혔으면 False"""
+        if doc is None: return False
+        if self.editor.document() is doc: return True
+        for i in range(self.doc_tabs.count()):
+            t = self._tab_at(i)
+            if t and t['doc'] is doc:
+                self.doc_tabs.setCurrentIndex(i); return True
+        self.statusBar().showMessage("검색했던 문서 탭이 닫혀 있습니다", 3000)
+        return False
+
+    def _open_path_safe(self, path):
+        try:
+            if path.lower().endswith('.txt'):
+                # 텍스트 파일: 읽기용 탭(저장 경로 없음)으로 — HTML 로 덮어쓰지 않게
+                name = os.path.basename(path) + " (텍스트)"
+                for i in range(self.doc_tabs.count()):
+                    t = self._tab_at(i)
+                    if t and t['path'] is None and t['name'] == name:
+                        self.doc_tabs.setCurrentIndex(i); return True
+                with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                    raw = f.read()
+                doc = self._make_doc(); doc.setPlainText(raw); doc.setModified(False)
+                self._add_doc_tab(doc, None, name); return True
+            self._open_path(path); return True
+        except Exception as e:
+            QMessageBox.warning(self, "열기 실패", f"{os.path.basename(path)}\n{e}"); return False
 
     # ────────────────────────────────────────────────────────────
     #  범위 추출
