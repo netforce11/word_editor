@@ -16,6 +16,7 @@ SAVE_DIR     = os.path.join(BASE_DIR, "data")
 BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
 SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
 LAST_FILE    = os.path.join(BASE_DIR, "_last_file.json")   # 마지막 작업 파일 (시작 시 자동 열기)
+SESSION_FILE = os.path.join(BASE_DIR, ".session.json")     # 열려 있던 탭 목록 + 활성 탭 (시작 시 복원)
 os.makedirs(SAVE_DIR,   exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
@@ -1045,8 +1046,9 @@ class Editor(QMainWindow):
         self._init_ui()
         self._init_shortcuts()
         self._init_autosave()
+        self._restoring  = True           # 세션 복원이 끝날 때까지 세션 파일을 덮어쓰지 않음 (첫 빈 탭 포함)
         self._add_doc_tab(self._make_doc(), None)   # 처음엔 빈 문서 탭 하나
-        QTimer.singleShot(0, self._restore_last_file)
+        QTimer.singleShot(0, self._restore_session)
 
     # ── 마지막 작업 파일 ─────────────────────────────────────────
     def _remember_file(self):
@@ -1055,6 +1057,54 @@ class Editor(QMainWindow):
             with open(LAST_FILE, 'w', encoding='utf-8') as f:
                 json.dump({'path': self.current_file}, f, ensure_ascii=False)
         except Exception: pass
+
+    # ── 탭 세션 (.session.json) ─────────────────────────────────
+    def _save_session(self):
+        """열린 탭(파일 경로가 있는 탭만, 탭 순서대로)과 활성 탭을 저장"""
+        if self._restoring: return
+        paths, active = [], None
+        cur = self._active_tab
+        for i in range(self.doc_tabs.count()):
+            t = self._tab_at(i)
+            if not t or not t['path']: continue
+            if t is cur: active = len(paths)
+            paths.append(os.path.abspath(t['path']))
+        try:
+            with open(SESSION_FILE, 'w', encoding='utf-8') as f:
+                json.dump({'tabs': paths, 'active': active}, f, ensure_ascii=False)
+        except Exception: pass
+
+    def _restore_session(self):
+        """시작 시 지난번 열려 있던 탭들을 다시 열고 활성 탭으로 이동.
+        세션 기록이 없거나 열 수 있는 파일이 하나도 없으면 예전처럼 마지막 파일 하나만 연다."""
+        try:
+            with open(SESSION_FILE, encoding='utf-8') as f:
+                data = json.load(f)
+            paths = [p for p in data.get('tabs', []) if isinstance(p, str)]
+            active = data.get('active')
+        except Exception:
+            paths, active = [], None
+        want = paths[active] if isinstance(active, int) and 0 <= active < len(paths) else None
+        opened = []
+        try:
+            for p in paths:
+                if not os.path.exists(p): continue
+                try:
+                    self._open_path(p); opened.append(p)
+                except Exception: pass
+            if not opened:
+                self._restore_last_file()
+        finally:
+            self._restoring = False
+        if not opened:
+            self._save_session(); return
+        target = want if want in opened else opened[-1]
+        for i in range(self.doc_tabs.count()):
+            t = self._tab_at(i)
+            if t['path'] and os.path.abspath(t['path']) == target:
+                self.doc_tabs.setCurrentIndex(i); break
+        self._save_session()
+        self.statusBar().showMessage(f"지난 세션 복원: 탭 {len(opened)}개", 3000)
 
     def _restore_last_file(self):
         """프로그램 시작 시 마지막으로 작업하던 파일 자동 열기"""
@@ -1940,6 +1990,7 @@ class Editor(QMainWindow):
             tab['path'] = path; tab['name'] = None
             self._refresh_tab_label(tab)
         self._remember_file()
+        self._save_session()
         self.setWindowTitle(f"문서 편집기 v2 — {os.path.basename(path)}")
         self.statusBar().showMessage(f"저장됨: {os.path.basename(path)}", 3000)
 
@@ -2122,6 +2173,7 @@ class Editor(QMainWindow):
         title = os.path.basename(tab['path']) if tab['path'] else (tab['name'] or "새 문서")
         self.setWindowTitle(f"문서 편집기 v2 — {title}")
         self._remember_file()
+        self._save_session()
         self._update_tree()
 
     def _save_tab(self, tab):
@@ -2149,6 +2201,7 @@ class Editor(QMainWindow):
         self.doc_tabs.removeTab(i)   # 현재 탭이었으면 currentChanged → 다른 탭으로 전환
         self._tabs = {k: v for k, v in self._tabs.items() if v is not tab}
         tab['doc'].deleteLater()
+        self._save_session()
 
     # ────────────────────────────────────────────────────────────
     #  백업
@@ -2681,6 +2734,7 @@ class Editor(QMainWindow):
                     if not self._save_tab(t): e.ignore(); return
         self.detail_panel.save_current(silent=True)
         self._remember_file()
+        self._save_session()
         super().closeEvent(e)
 
 
