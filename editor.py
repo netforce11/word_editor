@@ -17,6 +17,7 @@ BACKUP_DIR   = os.path.join(BASE_DIR, "backup")
 SNIPPET_FILE = os.path.join(BASE_DIR, "_snippets.json")
 LAST_FILE    = os.path.join(BASE_DIR, "_last_file.json")   # 마지막 작업 파일 (시작 시 자동 열기)
 SEARCH_FILES = os.path.join(BASE_DIR, "_search_files.json") # 복합 검색 추가 파일 목록 (경로 + 체크)
+FILE_TREE    = os.path.join(BASE_DIR, "_file_tree.json")    # 왼쪽 📁 파일 트리 (주제/소주제/세부 제목 + 파일 경로)
 MAX_EXTRA_FILES = 4
 os.makedirs(SAVE_DIR,   exist_ok=True)
 os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1198,6 +1199,21 @@ class Editor(QMainWindow):
         self._add_doc_tab(self._make_doc(), None)   # 처음엔 빈 문서 탭 하나
         QTimer.singleShot(0, self._restore_last_file)
 
+    # ── 왼쪽 패널 📁 파일 트리 탭 ────────────────────────────────
+    def _on_side_tab(self, i):
+        if i != 1 or self._file_tree is not None: return
+        from file_tree import FileTreePanel   # 처음 열 때만 불러옴
+        self._file_tree = FileTreePanel(FILE_TREE, self._open_path_safe,
+                                        lambda: self.current_file, SAVE_DIR)
+        self.side_tabs.blockSignals(True)
+        old = self.side_tabs.widget(1)
+        self.side_tabs.removeTab(1)
+        self.side_tabs.insertTab(1, self._file_tree, "📁 파일 트리")
+        self.side_tabs.setTabToolTip(1, "주제 / 소주제 / 세부 제목으로 파일 정리. 누르면 그 파일이 탭으로 열림")
+        self.side_tabs.setCurrentIndex(1)
+        self.side_tabs.blockSignals(False)
+        old.deleteLater()
+
     # ── 마지막 작업 파일 ─────────────────────────────────────────
     def _remember_file(self):
         if not self.current_file: return
@@ -1362,17 +1378,28 @@ class Editor(QMainWindow):
         sep2 = QFrame(); sep2.setFrameShape(QFrame.HLine); sep2.setStyleSheet("color:#e0e0e0;")
         sp_lay.addWidget(sep2)
 
-        date_lbl = QLabel("📋 날짜 목록"); date_lbl.setStyleSheet("font-weight:600;font-size:12px;color:#444;")
-        sp_lay.addWidget(date_lbl)
+        # 아래쪽: 📋 날짜 목록 | 📁 파일 트리 (탭). 파일 트리는 처음 누를 때 만들어짐 (file_tree 지연 import)
+        self.side_tabs = QTabWidget(); self.side_tabs.setDocumentMode(True)
+        self.side_tabs.setStyleSheet(
+            "QTabBar::tab{padding:3px 8px;font-size:12px;font-weight:600;color:#666;}"
+            "QTabBar::tab:selected{color:#1a73e8;}")
+        date_page = QWidget(); dp_lay = QVBoxLayout(date_page)
+        dp_lay.setContentsMargins(0,4,0,0); dp_lay.setSpacing(4)
         sort_asc  = QPushButton("오름차순"); sort_asc.setFixedHeight(24); sort_asc.clicked.connect(lambda: self._sort_tree('asc'))
         sort_desc = QPushButton("내림차순"); sort_desc.setFixedHeight(24); sort_desc.clicked.connect(lambda: self._sort_tree('desc'))
         sr = QHBoxLayout(); sr.addWidget(sort_asc); sr.addWidget(sort_desc); sr.setContentsMargins(0,0,0,0)
-        srw = QWidget(); srw.setLayout(sr); sp_lay.addWidget(srw)
+        srw = QWidget(); srw.setLayout(sr); dp_lay.addWidget(srw)
         self.tree = QTreeWidget(); self.tree.setHeaderHidden(True); self.tree.setAlternatingRowColors(True)
         self.tree.itemClicked.connect(self._tree_clicked)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
-        sp_lay.addWidget(self.tree)
+        dp_lay.addWidget(self.tree)
+        self.side_tabs.addTab(date_page, "📋 날짜 목록")
+        self._file_tree = None
+        self.side_tabs.addTab(QWidget(), "📁 파일 트리")
+        self.side_tabs.setTabToolTip(1, "주제 / 소주제 / 세부 제목으로 파일 정리. 누르면 그 파일이 탭으로 열림")
+        self.side_tabs.currentChanged.connect(self._on_side_tab)
+        sp_lay.addWidget(self.side_tabs)
 
         # 사이드바 애니메이션
         self._side_visible = True
@@ -2010,6 +2037,14 @@ class Editor(QMainWindow):
             ("=PMT(5%/12,36,-10000)", "재무: PV · FV · PMT · NPER · NPV · IRR"),
             ("=OPTFEE(B2,B3,B5,B8)", "옵션 수수료 (브로커, 상품, 프리미엄, 수량)"),
             ("경고 줄 (자동)", "🔴 수수료 비중 10% 초과 · 🟠 최소 $1.00 / SPY 조기 배정 · 🟡 프리미엄 $0.05 미만"),
+        ]),
+        ("📁 파일 트리 (왼쪽 패널 아래 탭)", [
+            ("➕ 주제 추가", "맨 위 단계에 주제 추가"),
+            ("항목 우클릭", "하위 항목 추가 · 이름 변경 · 파일 연결 · 지금 보고 있는 파일 연결 · 위/아래 · 삭제"),
+            ("파일 있는 항목 클릭", "그 파일을 새 탭으로 열기 (이미 열려 있으면 그 탭으로). 원래 파일은 위 탭을 눌러 돌아감"),
+            ("파일 없는 항목 클릭", "펼치기 / 접기 (프로그램 시작 시에는 모두 접힘)"),
+            ("끌어서 놓기", "항목 순서 · 위치 바꾸기 (다른 항목 위에 놓으면 그 하위로)"),
+            ("빨간 글씨", "연결된 파일이 없어짐 → 우클릭 → 파일 연결로 다시 지정"),
         ]),
         ("파일", [
             ("Ctrl+S / Alt+S", "저장"),
