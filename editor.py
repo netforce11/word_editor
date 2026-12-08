@@ -78,9 +78,21 @@ def parse_date_key(line: str):
         return f"{m.group(1)}.{m.group(2)} {m.group(3)}"
     return None
 
+# 날짜 구분이 없는 문서용: '1.월간 만기 전략', '2) 슈퍼 메가 로우' 같은 번호 소제목 줄
+HEADING_PATTERN = re.compile(r'^\s*(\d{1,2})\s*[.)]\s*(?=[^\d\s])(.{1,60})$')
+NO_HEADING_KEY  = "문서 메모"   # 날짜 없는 문서에서 첫 소제목 위쪽(또는 소제목이 없는 문서)
+_BAD_FN_CHARS   = re.compile(r'[\\/:*?"<>|\t]')
+
+def parse_heading_key(line: str):
+    """번호 소제목 줄이면 '1.월간 만기 전략' 반환, 아니면 None"""
+    m = HEADING_PATTERN.match(line)
+    if m:
+        return f"{m.group(1)}.{m.group(2).strip()}"
+    return None
+
 def date_key_to_filename(key: str) -> str:
-    """'12.02 월요일' → '12.02_월요일.html'"""
-    return key.replace(' ', '_') + '.html'
+    """'12.02 월요일' → '12.02_월요일.html' (소제목 키의 / : 등 파일명에 못 쓰는 글자는 _ 로)"""
+    return _BAD_FN_CHARS.sub('_', key).replace(' ', '_') + '.html'
 
 def filename_to_date_key(fn: str) -> str:
     """'12.02_월요일.html' → '12.02 월요일'"""
@@ -543,6 +555,8 @@ class DetailPanel(QWidget):
         self.editor.setPlaceholderText(
             "← 왼쪽에서 날짜 섹션으로 이동하면\n"
             "   해당 날짜의 세부 기록이 여기에 로드됩니다.\n\n"
+            "   날짜 구분이 없는 문서는 1. 2. 3. 같은 번호 소제목별로,\n"
+            "   소제목이 없으면 문서 하나에 메모 하나로 기록됩니다.\n\n"
             "   날짜가 선택되지 않은 상태에서도\n"
             "   자유롭게 메모할 수 있습니다.")
         self.editor.textChanged.connect(self._on_text_changed)
@@ -1716,6 +1730,10 @@ class Editor(QMainWindow):
                     lines = block.text().split('\u2028'); continue
             break
 
+        if not active_key and not self._doc_has_dates():
+            # 날짜 구분이 없는 문서: 번호 소제목(1. 2. 3.)을 섹션으로, 소제목 위쪽은 '문서 메모'
+            active_key = self._heading_key_at_cursor()
+
         if active_key and active_key != self._cur_date_key:
             self._cur_date_key = active_key
             self.lbl_left_date.setText(f"현재: {active_key}")
@@ -1724,6 +1742,35 @@ class Editor(QMainWindow):
                 self.detail_panel.switch_to(active_key, self._detail_dir)
         elif not active_key:
             self.lbl_left_date.setText("")
+
+    def _doc_has_dates(self):
+        """왼쪽 문서에 /MM.DD 요일/ 헤더가 하나라도 있는지 (문서가 안 바뀌었으면 이전 결과 재사용)"""
+        doc = self.editor.document()
+        sig = (id(doc), doc.revision())
+        if getattr(self, '_has_dates_sig', None) != sig:
+            self._has_dates_sig = sig
+            self._has_dates = not doc.find(QRegularExpression(DATE_PATTERN.pattern)).isNull()
+        return self._has_dates
+
+    def _heading_key_at_cursor(self):
+        """커서 줄에서 위로 올라가며 가장 가까운 번호 소제목 → 키. 없으면 NO_HEADING_KEY"""
+        cursor = self.editor.textCursor()
+        block  = cursor.block()
+        lines  = block.text().split('\u2028')
+        upto, n = cursor.positionInBlock(), 0
+        for i, line in enumerate(lines):
+            if n > upto:
+                lines = lines[:i]; break
+            n += len(line) + 1
+        while True:
+            for line in reversed(lines):
+                k = parse_heading_key(line)
+                if k:
+                    return k
+            block = block.previous()
+            if not block.isValid():
+                return NO_HEADING_KEY
+            lines = block.text().split('\u2028')
 
     # ────────────────────────────────────────────────────────────
     #  현재 에디터 반환 (포커스 기준)
@@ -2555,7 +2602,7 @@ class Editor(QMainWindow):
     # ────────────────────────────────────────────────────────────
     def _form_path(self, key):
         if not (key and self._detail_dir): return None
-        return os.path.join(self._detail_dir, key.replace(' ', '_') + '.sheet.json')
+        return os.path.join(self._detail_dir, date_key_to_filename(key)[:-len('.html')] + '.sheet.json')
 
     def _form_keys(self):
         """계산표 파일이 있는 날짜 키 집합"""
