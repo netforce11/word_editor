@@ -8,6 +8,7 @@ mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아
         PV FV PMT NPER NPV IRR  (엑셀과 같은 부호 규칙)
 - 옵션 매수 양식: 콜 매수 / 풋 매수 / 콜 스프레드 / 풋 스프레드
   (노란 칸 입력 → 파란 칸 목표 매도·예상 손익 등 자동 계산)
+- 시트 3장(Sheet1~3, ＋로 추가), ◫ 나란히 보기로 두 시트를 좌/우에 함께 표시
 - 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (입력값/수식만)
 """
 import csv, html, io, json, math, os, re
@@ -780,9 +781,12 @@ from PyQt5.QtGui import QKeySequence, QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QShortcut, QLineEdit, QMenu,
                              QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange,
                              QStyledItemDelegate,
-                             QPushButton, QApplication, QAbstractItemView, QMessageBox)
+                             QPushButton, QApplication, QAbstractItemView, QMessageBox,
+                             QTabBar, QSplitter, QInputDialog)
 
-ROWS, COLS = 40, 8
+ROWS, COLS = 100, 8      # 기본 100행 (내용이 더 아래까지 있으면 자동으로 늘어남)
+SHEETS = 3               # 새 계산표는 Sheet1~Sheet3
+COL_W = 90               # 모든 열 같은 기본 너비
 RAW = Qt.UserRole
 REF_COLORS = ['#1a73e8', '#d93025', '#188038', '#a142f4', '#e37400', '#00838f']   # 참조 칸 박스 색
 STYLE_BG = {'input': '#fff8d6', 'calc': '#eef4ff', 'pct': '#eef4ff', 'title': '#e8f5e9', 'memo': '#fafafa'}
@@ -967,39 +971,18 @@ class _SheetTable(QTableWidget):
         super().keyPressEvent(e)
 
 
-class MiniSheetWidget(QWidget):
-    """날짜별 계산표. load(path, title)로 날짜 전환, 입력할 때마다 자동 저장."""
+class _SheetPane(QWidget):
+    """시트 한 장을 보여주는 칸: 수식 줄 + 표 + 아래 시트 탭(Sheet1 | Sheet2 | ...).
+    나란히 보기에서는 이 칸이 좌/우 두 개. 데이터는 MiniSheetWidget.sheets 를 함께 씀."""
 
-    def __init__(self, on_saved=None, on_close=None):
+    def __init__(self, owner, idx=0):
         super().__init__()
-        self.on_saved, self.on_close = on_saved, on_close
-        self.path = None
-        self.sheet, self.styles = Sheet(), {}
+        self.owner, self.idx = owner, idx
         self._updating = False
         self._clip = None      # 이 표에서 복사한 내용: (클립보드 텍스트, 원본 수식 칸, 스타일 칸, 시작 행, 시작 열)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
-
-        hdr = QWidget(); hdr.setStyleSheet("background:#1a73e8;"); hdr.setFixedHeight(28)
-        hl = QHBoxLayout(hdr); hl.setContentsMargins(10, 0, 6, 0)
-        self.lbl_title = QLabel("📊 계산표")
-        self.lbl_title.setStyleSheet("color:#fff;font-weight:700;font-size:12px;")
-        self.lbl_saved = QLabel(""); self.lbl_saved.setStyleSheet("color:#cfe0ff;font-size:11px;")
-        bss = ("QPushButton{border:1px solid #fff;border-radius:4px;color:#fff;"
-               "background:transparent;font-size:11px;padding:0 8px;}"
-               "QPushButton:hover{background:rgba(255,255,255,0.15);}")
-        self.lang = 'ko'
-        self.btn_lang = QPushButton("🌐 English"); self.btn_lang.setFixedHeight(20)
-        self.btn_lang.setStyleSheet(bss); self.btn_lang.setToolTip("양식 라벨 한글 ↔ 영어")
-        self.btn_lang.clicked.connect(self.toggle_lang)
-        btn_del = QPushButton("🗑 삭제"); btn_del.setFixedHeight(20); btn_del.setStyleSheet(bss)
-        btn_del.clicked.connect(self._delete_all)
-        btn_hide = QPushButton("✕ 닫기"); btn_hide.setFixedHeight(20); btn_hide.setStyleSheet(bss)
-        btn_hide.clicked.connect(self._hide)
-        hl.addWidget(self.lbl_title); hl.addStretch(); hl.addWidget(self.lbl_saved)
-        hl.addSpacing(6); hl.addWidget(self.btn_lang); hl.addWidget(btn_del); hl.addWidget(btn_hide)
-        lay.addWidget(hdr)
 
         self.lbl_cell = QLabel()
         self.lbl_cell.setStyleSheet("font-family:Consolas,monospace;color:#333;padding:2px 6px;"
@@ -1013,9 +996,7 @@ class MiniSheetWidget(QWidget):
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked |
                                    QAbstractItemView.EditKeyPressed |
                                    QAbstractItemView.AnyKeyPressed)
-        self.table.setColumnWidth(0, 130)
-        for c in range(1, COLS):
-            self.table.setColumnWidth(c, {1: 110, 2: 230}.get(c, 90))
+        self.table.horizontalHeader().setDefaultSectionSize(COL_W)   # 모든 열 같은 너비
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setWordWrap(True); self.table.setTextElideMode(Qt.ElideNone)
         self.table.installEventFilter(self)
@@ -1028,90 +1009,80 @@ class MiniSheetWidget(QWidget):
         self.table.customContextMenuRequested.connect(self._context_menu)
         lay.addWidget(self.table)
 
+        # 아래 시트 탭 (엑셀처럼) + 시트 추가 버튼
+        bar = QWidget(); bar.setObjectName("sheetTabs")
+        bar.setStyleSheet("#sheetTabs{background:#f1f3f4;border-top:1px solid #dadce0;}")
+        bl = QHBoxLayout(bar); bl.setContentsMargins(4, 0, 4, 0); bl.setSpacing(2)
+        self.tabs = QTabBar(); self.tabs.setDrawBase(False); self.tabs.setExpanding(False)
+        self.tabs.setShape(QTabBar.RoundedSouth)
+        self.tabs.setStyleSheet("QTabBar::tab{padding:2px 12px;font-size:11px;background:#f1f3f4;"
+                                "border:none;color:#444;}"
+                                "QTabBar::tab:selected{background:#fff;color:#188038;font-weight:700;"
+                                "border-bottom:2px solid #188038;}")
+        self.tabs.setToolTip("두 번 클릭: 시트 이름 바꾸기")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.tabBarDoubleClicked.connect(self.owner.rename_sheet)
+        btn_add = QPushButton("+"); btn_add.setFixedSize(24, 22); btn_add.setToolTip("시트 추가")
+        btn_add.setStyleSheet("QPushButton{border:none;padding:0;color:#444;font-size:16px;font-weight:700;}"
+                              "QPushButton:hover{background:#e0e0e0;}")
+        btn_add.clicked.connect(lambda: self.owner.add_sheet(self))
+        bl.addWidget(self.tabs); bl.addWidget(btn_add); bl.addStretch()
+        lay.addWidget(bar)
+
         for r in range(ROWS):
             for c in range(COLS):
                 self.table.setItem(r, c, QTableWidgetItem())
         self.table.itemChanged.connect(self._on_changed)
         self.table.currentCellChanged.connect(lambda *_: self._show_current())
 
-    # ── 날짜 전환 / 저장 ───────────────────────────────────────
-    def load(self, path, title):
-        self.path = path
-        self.lbl_title.setText(f"📊 {title} 계산표")
-        d = {}
-        if path and os.path.exists(path):
-            try:
-                with open(path, encoding='utf-8') as f:
-                    d = json.load(f)
-            except Exception:
-                d = {}
-        self.sheet, self.styles = Sheet(d.get('cells', {})), dict(d.get('styles', {}))
-        if self.table.rowCount() > ROWS:
-            self.table.setRowCount(ROWS)   # 앞 날짜에서 늘어난 행(칸 아이템)은 버림, 필요하면 _fill이 다시 늘림
-        self.lang = d.get('lang', 'ko')
-        self.btn_lang.setText("🌐 한글" if self.lang == 'en' else "🌐 English")
-        self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
-        self._fill(); self._show_current()
+    # ── 보여줄 시트 (MiniSheetWidget.sheets 의 한 장) ──
+    @property
+    def sheet(self):
+        return self.owner.sheets[self.idx]['sheet']
 
-    def has_data(self):
-        return bool(self.sheet.cells)
+    @sheet.setter
+    def sheet(self, v):
+        self.owner.sheets[self.idx]['sheet'] = v
+
+    @property
+    def styles(self):
+        return self.owner.sheets[self.idx]['styles']
+
+    @styles.setter
+    def styles(self, v):
+        self.owner.sheets[self.idx]['styles'] = v
+
+    def sync_tabs(self):
+        """시트 목록이 바뀌면 탭 다시 그림 (현재 탭 유지)"""
+        self.tabs.blockSignals(True)
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        for s in self.owner.sheets:
+            self.tabs.addTab(s['name'])
+        self.idx = min(self.idx, len(self.owner.sheets) - 1)
+        self.tabs.setCurrentIndex(self.idx)
+        self.tabs.blockSignals(False)
+
+    def _tab_changed(self, i):
+        if i >= 0 and i != self.idx:
+            self.show_sheet(i)
+            self.table.setFocus()
+
+    def show_sheet(self, idx):
+        """이 칸에 다른 시트 표시. 앞 시트에서 늘어난 행·설명 줄 높이·합친 칸은 정리."""
+        self.idx = idx
+        self._clip = None
+        self.tabs.blockSignals(True); self.tabs.setCurrentIndex(idx); self.tabs.blockSignals(False)
+        if self.table.rowCount() > ROWS:
+            self.table.setRowCount(ROWS)   # 앞 시트에서 늘어난 행(칸 아이템)은 버림, 필요하면 _fill이 다시 늘림
+        self.table.clearSpans()
+        h = self.table.verticalHeader().defaultSectionSize()
+        for row in range(self.table.rowCount()):
+            self.table.setRowHeight(row, h)
+        self._fill(); self._show_current()
 
     def _save(self):
-        if not self.path:
-            return
-        try:
-            if self.sheet.cells:
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                styles = {k: v for k, v in self.styles.items() if k in self.sheet.cells
-                          or v == 'input'}
-                with open(self.path, 'w', encoding='utf-8') as f:
-                    json.dump({'cells': self.sheet.cells, 'styles': styles, 'lang': self.lang},
-                              f, ensure_ascii=False, indent=1)
-            elif os.path.exists(self.path):
-                os.remove(self.path)          # 비우면 파일도 정리 → 날짜 표시도 사라짐
-            self.lbl_saved.setText("저장됨 ✓")
-            if self.on_saved:
-                self.on_saved()
-        except Exception as e:
-            self.lbl_saved.setText(f"저장 오류: {e}")
-
-    # ── 양식 삽입 ──────────────────────────────────────────────
-    def insert_option_form(self, strategy):
-        """기존 내용 아래(한 줄 띄우고)에 옵션 매수 양식 추가"""
-        used = [split_ref(k)[0] for k in self.sheet.cells]
-        top = (max(used) + 2) if used else 0
-        cells, styles = option_template(strategy, top)
-        if self.lang == 'en':
-            cells = {k: (translate_label(v, True) if styles.get(k) in ('title', 'label', 'note', 'memo') else
-                         v.replace('=OPTWARN(0,', '=OPTWARN(1,') if styles.get(k) == 'warn' else v)
-                     for k, v in cells.items()}
-        for k, v in cells.items():
-            self.sheet.set(k, v)
-        self.styles.update(styles)
-        self._fill()
-        first_input = next(k for k, s in styles.items() if s == 'input')
-        r, c = split_ref(first_input)
-        self.table.setCurrentCell(r, c)
-        self.table.scrollToItem(self.table.item(r, c))
-        self.table.setFocus()
-        self._save()
-
-    def toggle_lang(self):
-        """양식 라벨(제목/항목/단위)을 한글 ↔ 영어로 전환. 수식과 값은 그대로."""
-        to_en = self.lang != 'en'
-        for ref, st in self.styles.items():
-            raw = self.sheet.cells.get(ref)
-            if raw and st in ('title', 'label', 'note', 'memo') and not raw.startswith('='):
-                self.sheet.set(ref, translate_label(raw, to_en))
-        for ref, st in self.styles.items():                # 경고 문장 언어
-            raw = self.sheet.cells.get(ref, '')
-            if st == 'warn' and raw.startswith('=OPTWARN('):
-                self.sheet.set(ref, '=OPTWARN(' + ('1' if to_en else '0') + raw[len('=OPTWARN(') + 1:])
-        self.lang = 'en' if to_en else 'ko'
-        self.btn_lang.setText("🌐 한글" if to_en else "🌐 English")
-        self._fill(); self._show_current()
-        if self.sheet.cells:
-            self._save()
+        self.owner._save(self)
 
     # ── 화면 ───────────────────────────────────────────────────
     def _fill(self):
@@ -1129,14 +1100,14 @@ class MiniSheetWidget(QWidget):
             if st == 'memo' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
                 if c == 0:
-                    self.table.setSpan(r, 0, 1, 4)        # A~D 에 걸쳐 표시
+                    self.table.setSpan(r, 0, 1, COLS)     # 열 너비가 같아도 다 보이도록 A~H 전체에 걸쳐 표시
                     n = len(_wrap(self.sheet.cells[ref]).split('\n'))
                     self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * n + 8)
             elif st == 'warn' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
                 v = self.sheet.value(ref)
                 lines = sum(len(_wrap(x).split('\n')) for x in str(v).split('\n'))
-                self.table.setSpan(r, 0, 1, 4)
+                self.table.setSpan(r, 0, 1, COLS)
                 self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * lines + 10)
             elif st == 'title' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
@@ -1181,7 +1152,6 @@ class MiniSheetWidget(QWidget):
                            (st == 'memo' and raw.startswith('[')) else QFont())
                 it.setToolTip(raw if raw.startswith('=') or err or st == 'memo' else '')
         self._updating = False
-
     def _on_changed(self, item):
         if self._updating:
             return
@@ -1213,6 +1183,8 @@ class MiniSheetWidget(QWidget):
         self.lbl_cell.setText(f"{ref}:  {self.sheet.cells.get(ref, '')}")
 
     def eventFilter(self, obj, e):
+        if obj is self.table and e.type() == QEvent.FocusIn:
+            self.owner._active = self
         if obj is self.table and e.type() == e.KeyPress and \
                 e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and \
                 self.table.state() != QAbstractItemView.EditingState:
@@ -1254,7 +1226,7 @@ class MiniSheetWidget(QWidget):
                       [[self.styles.get(x) for x in row] for row in refs], t, l)
         QApplication.clipboard().setText(text)
         n = (b - t + 1) * (r - l + 1)
-        self.lbl_saved.setText(f"{n}칸 복사됨" if n > 1 else "복사됨")
+        self.owner.lbl_saved.setText(f"{n}칸 복사됨" if n > 1 else "복사됨")
 
     def _cut(self):
         self._copy()
@@ -1355,14 +1327,218 @@ class MiniSheetWidget(QWidget):
         self.table.setRangeSelected(rng, True)
         self._show_current(); self._save()
 
+
+class MiniSheetWidget(QWidget):
+    """날짜별 계산표 (시트 여러 장). load(path, title)로 날짜 전환, 입력할 때마다 자동 저장.
+    ◫ 나란히 보기: 표를 좌/우 두 칸으로 나눠 Sheet1 | Sheet2 처럼 두 시트를 함께 봄."""
+
+    def __init__(self, on_saved=None, on_close=None):
+        super().__init__()
+        self.on_saved, self.on_close = on_saved, on_close
+        self.path = None
+        self.sheets = self._blank_sheets()
+        self.lang = 'ko'
+        self._active = None       # 마지막으로 입력한 칸 (나란히 보기에서 왼쪽/오른쪽)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+
+        hdr = QWidget(); hdr.setStyleSheet("background:#1a73e8;"); hdr.setFixedHeight(28)
+        hl = QHBoxLayout(hdr); hl.setContentsMargins(10, 0, 6, 0)
+        self.lbl_title = QLabel("📊 계산표")
+        self.lbl_title.setStyleSheet("color:#fff;font-weight:700;font-size:12px;")
+        self.lbl_saved = QLabel(""); self.lbl_saved.setStyleSheet("color:#cfe0ff;font-size:11px;")
+        bss = ("QPushButton{border:1px solid #fff;border-radius:4px;color:#fff;"
+               "background:transparent;font-size:11px;padding:0 8px;}"
+               "QPushButton:hover{background:rgba(255,255,255,0.15);}"
+               "QPushButton:checked{background:rgba(255,255,255,0.3);}")
+        self.btn_split = QPushButton("◫ 나란히"); self.btn_split.setFixedHeight(20)
+        self.btn_split.setStyleSheet(bss); self.btn_split.setCheckable(True)
+        self.btn_split.setToolTip("시트 두 장을 좌/우로 나란히 보기 (Sheet1 | Sheet2)")
+        self.btn_split.toggled.connect(self.set_split)
+        self.btn_lang = QPushButton("🌐 English"); self.btn_lang.setFixedHeight(20)
+        self.btn_lang.setStyleSheet(bss); self.btn_lang.setToolTip("양식 라벨 한글 ↔ 영어")
+        self.btn_lang.clicked.connect(self.toggle_lang)
+        btn_del = QPushButton("🗑 삭제"); btn_del.setFixedHeight(20); btn_del.setStyleSheet(bss)
+        btn_del.clicked.connect(self._delete_all)
+        btn_hide = QPushButton("✕ 닫기"); btn_hide.setFixedHeight(20); btn_hide.setStyleSheet(bss)
+        btn_hide.clicked.connect(self._hide)
+        hl.addWidget(self.lbl_title); hl.addStretch(); hl.addWidget(self.lbl_saved)
+        hl.addSpacing(6)
+        for b in (self.btn_split, self.btn_lang, btn_del, btn_hide):
+            hl.addWidget(b)
+        lay.addWidget(hdr)
+
+        self.split = QSplitter(Qt.Horizontal); self.split.setChildrenCollapsible(False)
+        self.panes = [_SheetPane(self, 0)]
+        self.split.addWidget(self.panes[0])
+        lay.addWidget(self.split)
+        self.panes[0].sync_tabs()
+
+    @staticmethod
+    def _blank_sheets():
+        return [{'name': f"Sheet{i + 1}", 'sheet': Sheet(), 'styles': {}} for i in range(SHEETS)]
+
+    # 지금 입력 중인(마지막으로 포커스가 간) 칸 — 양식 넣기·외부 setFocus 대상
+    @property
+    def pane(self):
+        return self._active if self._active in self.panes else self.panes[0]
+
+    @property
+    def table(self):
+        return self.pane.table
+
+    @property
+    def sheet(self):
+        return self.pane.sheet
+
+    # ── 시트 추가 / 이름 / 나란히 보기 ─────────────────────────
+    def add_sheet(self, pane=None):
+        n = len(self.sheets) + 1
+        names = {s['name'] for s in self.sheets}
+        while f"Sheet{n}" in names:
+            n += 1
+        self.sheets.append({'name': f"Sheet{n}", 'sheet': Sheet(), 'styles': {}})
+        for p in self.panes:
+            p.sync_tabs()
+        (pane or self.pane).show_sheet(len(self.sheets) - 1)
+        self._save_file()
+
+    def rename_sheet(self, i):
+        if i < 0:
+            return
+        name, ok = QInputDialog.getText(self, "시트 이름", "새 이름:", text=self.sheets[i]['name'])
+        name = name.strip()
+        if ok and name and name != self.sheets[i]['name']:
+            self.sheets[i]['name'] = name
+            for p in self.panes:
+                p.sync_tabs()
+            self._save_file()
+
+    def set_split(self, on):
+        """좌/우 나란히 보기. 오른쪽 칸은 켤 때만 만들고, 끄면 해제 (메모리)."""
+        if self.btn_split.isChecked() != on:
+            self.btn_split.blockSignals(True); self.btn_split.setChecked(on); self.btn_split.blockSignals(False)
+        if on and len(self.panes) == 1:
+            left = self.panes[0]
+            right = _SheetPane(self, 1 if left.idx == 0 else 0)   # Sheet1 | Sheet2
+            self.panes.append(right)
+            self.split.addWidget(right)
+            right.sync_tabs(); right.show_sheet(right.idx)
+            w = max(self.split.width(), 400)
+            self.split.setSizes([w // 2, w - w // 2])
+        elif not on and len(self.panes) == 2:
+            right = self.panes.pop()
+            right.hide(); right.setParent(None); right.deleteLater()
+
+    # ── 날짜 전환 / 저장 ───────────────────────────────────────
+    def load(self, path, title):
+        self.path = path
+        self.lbl_title.setText(f"📊 {title} 계산표")
+        d = {}
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    d = json.load(f)
+            except Exception:
+                d = {}
+        self.sheets = self._blank_sheets()
+        if d.get('sheets'):
+            self.sheets = [{'name': s.get('name') or f"Sheet{i + 1}", 'sheet': Sheet(s.get('cells', {})),
+                            'styles': dict(s.get('styles', {}))} for i, s in enumerate(d['sheets'])]
+        elif d.get('cells'):                        # 예전 파일 (시트 1장) → Sheet1
+            self.sheets[0]['sheet'] = Sheet(d['cells'])
+            self.sheets[0]['styles'] = dict(d.get('styles', {}))
+        self.lang = d.get('lang', 'ko')
+        self.btn_lang.setText("🌐 한글" if self.lang == 'en' else "🌐 English")
+        self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
+        for i, p in enumerate(self.panes):
+            p.sync_tabs(); p.show_sheet(min(i, len(self.sheets) - 1))
+
+    def has_data(self):
+        return any(s['sheet'].cells for s in self.sheets)
+
+    def _save(self, origin=None):
+        """칸이 바뀐 뒤 호출: 같은 시트를 보고 있는 다른 칸도 새로 그리고 파일 저장"""
+        for p in self.panes:
+            if p is not origin and origin is not None and p.idx == origin.idx:
+                p._fill(); p._show_current()
+        self._save_file()
+
+    def _save_file(self):
+        if not self.path:
+            return
+        try:
+            if self.has_data():
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                out = []
+                for s in self.sheets:
+                    cells = s['sheet'].cells
+                    out.append({'name': s['name'], 'cells': cells,
+                                'styles': {k: v for k, v in s['styles'].items()
+                                           if k in cells or v == 'input'}})
+                with open(self.path, 'w', encoding='utf-8') as f:
+                    json.dump({'sheets': out, 'lang': self.lang}, f, ensure_ascii=False, indent=1)
+            elif os.path.exists(self.path):
+                os.remove(self.path)          # 비우면 파일도 정리 → 날짜 표시도 사라짐
+            self.lbl_saved.setText("저장됨 ✓")
+            if self.on_saved:
+                self.on_saved()
+        except Exception as e:
+            self.lbl_saved.setText(f"저장 오류: {e}")
+
+    # ── 양식 삽입 ──────────────────────────────────────────────
+    def insert_option_form(self, strategy):
+        """지금 보고 있는 시트의 기존 내용 아래(한 줄 띄우고)에 옵션 매수 양식 추가"""
+        p = self.pane
+        used = [split_ref(k)[0] for k in p.sheet.cells]
+        top = (max(used) + 2) if used else 0
+        cells, styles = option_template(strategy, top)
+        if self.lang == 'en':
+            cells = {k: (translate_label(v, True) if styles.get(k) in ('title', 'label', 'note', 'memo') else
+                         v.replace('=OPTWARN(0,', '=OPTWARN(1,') if styles.get(k) == 'warn' else v)
+                     for k, v in cells.items()}
+        for k, v in cells.items():
+            p.sheet.set(k, v)
+        p.styles.update(styles)
+        p._fill()
+        first_input = next(k for k, s in styles.items() if s == 'input')
+        r, c = split_ref(first_input)
+        p.table.setCurrentCell(r, c)
+        p.table.scrollToItem(p.table.item(r, c))
+        p.table.setFocus()
+        self._save(p)
+
+    def toggle_lang(self):
+        """양식 라벨(제목/항목/단위)을 한글 ↔ 영어로 전환 (모든 시트). 수식과 값은 그대로."""
+        to_en = self.lang != 'en'
+        for s in self.sheets:
+            sheet, sty = s['sheet'], s['styles']
+            for ref, st in sty.items():
+                raw = sheet.cells.get(ref)
+                if raw and st in ('title', 'label', 'note', 'memo') and not raw.startswith('='):
+                    sheet.set(ref, translate_label(raw, to_en))
+            for ref, st in sty.items():                # 경고 문장 언어
+                raw = sheet.cells.get(ref, '')
+                if st == 'warn' and raw.startswith('=OPTWARN('):
+                    sheet.set(ref, '=OPTWARN(' + ('1' if to_en else '0') + raw[len('=OPTWARN(') + 1:])
+        self.lang = 'en' if to_en else 'ko'
+        self.btn_lang.setText("🌐 한글" if to_en else "🌐 English")
+        for p in self.panes:
+            p._fill(); p._show_current()
+        if self.has_data():
+            self._save_file()
+
     def _delete_all(self):
-        if not self.sheet.cells:
+        if not self.has_data():
             self._hide(); return
-        if QMessageBox.question(self, "계산표 삭제", "이 날짜의 계산표를 모두 지울까요?") \
+        if QMessageBox.question(self, "계산표 삭제", "이 날짜의 계산표(모든 시트)를 지울까요?") \
                 != QMessageBox.Yes:
             return
-        self.sheet, self.styles = Sheet(), {}
-        self._fill(); self._save(); self._hide()
+        self.sheets = self._blank_sheets()
+        for p in self.panes:
+            p.sync_tabs(); p.show_sheet(p.idx)
+        self._save_file(); self._hide()
 
     def _hide(self):
         self.hide()

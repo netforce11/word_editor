@@ -598,7 +598,7 @@ class DetailPanel(QWidget):
 
     def _release_sheet(self):
         """
-        계산표를 닫거나 계산표 없는 날짜로 가면 위젯(표 칸 320개 + 셀 캐시)을 해제.
+        계산표를 닫거나 계산표 없는 날짜로 가면 위젯(표 칸 800개 × 보이는 칸 수 + 셀 캐시)을 해제.
         숨겨만 두면 한 번 연 뒤로는 프로그램 끝날 때까지 메모리에 남음. 다시 열 때 새로 만듦.
         """
         sw, self.sheet_widget = self.sheet_widget, None
