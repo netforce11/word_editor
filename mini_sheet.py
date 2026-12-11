@@ -9,7 +9,8 @@ mini_sheet.py — 초간단 계산표 (날짜 우클릭 → 오른쪽 메모 아
 - 옵션 매수 양식: 콜 매수 / 풋 매수 / 콜 스프레드 / 풋 스프레드
   (노란 칸 입력 → 파란 칸 목표 매도·예상 손익 등 자동 계산)
 - 시트 3장(Sheet1~3, ＋로 추가), ◫ 나란히 보기로 두 시트를 좌/우에 함께 표시
-- 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (입력값/수식만)
+- 셀 병합: 여러 칸 선택 → 우클릭 '셀 병합' (왼쪽 위 칸 내용만 남음) / '셀 병합 해제'
+- 저장: 날짜 메모 파일 옆 'MM.DD_요일.sheet.json' (시트별 입력값/수식, 병합 범위)
 """
 import csv, html, io, json, math, os, re
 
@@ -773,6 +774,102 @@ def insert_cells(cells, styles, kind, top, left, bottom, right, max_cols=None):
     return new_cells, new_styles
 
 
+# ── 셀 병합 (Qt 없이 테스트 가능) ─────────────────────────────────
+#  병합 하나 = (top, left, bottom, right) 0부터 세는 행/열. 파일에는 "A1:C1" 문자열로 저장.
+def _overlaps(a, b):
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+def merge_to_str(m):
+    t, l, b, r = m
+    return f"{idx_to_col(l)}{t + 1}:{idx_to_col(r)}{b + 1}"
+
+
+def merge_from_str(s):
+    a, b = s.split(':')
+    (r1, c1), (r2, c2) = split_ref(a), split_ref(b)
+    return (min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2))
+
+
+def merge_cells(cells, styles, merges, top, left, bottom, right):
+    """(top,left)~(bottom,right)를 한 칸으로 병합. 엑셀처럼 왼쪽 위 칸 내용만 남기고 나머지는 지움.
+    선택이 기존 병합과 겹치면 그 병합까지 포함하도록 넓힘.
+    반환: (새 cells, 새 styles, 새 merges, 병합 영역). 한 칸뿐이면 영역은 None."""
+    box = (top, left, bottom, right)
+    rest = list(merges)
+    grown = True
+    while grown:                               # 겹치는 병합을 다 삼킬 때까지 영역 넓히기
+        grown = False
+        for m in rest:
+            if _overlaps(box, m):
+                box = (min(box[0], m[0]), min(box[1], m[1]), max(box[2], m[2]), max(box[3], m[3]))
+                rest.remove(m); grown = True
+                break
+    t, l, b, r = box
+    if t == b and l == r:
+        return dict(cells), dict(styles), rest, None
+    keep = f"{idx_to_col(l)}{t + 1}"
+    inside = lambda ref: (lambda rc: t <= rc[0] <= b and l <= rc[1] <= r)(split_ref(ref))
+    new_cells = {k: v for k, v in cells.items() if k == keep or not inside(k)}
+    new_styles = {k: v for k, v in styles.items() if k == keep or not inside(k)}
+    return new_cells, new_styles, rest + [box], box
+
+
+def merge_lost(cells, top, left, bottom, right):
+    """병합하면 지워질(왼쪽 위가 아닌) 칸 중 내용이 있는 칸 수"""
+    keep = f"{idx_to_col(left)}{top + 1}"
+    n = 0
+    for k, v in cells.items():
+        r, c = split_ref(k)
+        if k != keep and v and top <= r <= bottom and left <= c <= right:
+            n += 1
+    return n
+
+
+def unmerge_cells(merges, top, left, bottom, right):
+    """선택 영역과 겹치는 병합을 모두 해제. 반환: (남은 merges, 해제한 개수)"""
+    box = (top, left, bottom, right)
+    keep = [m for m in merges if not _overlaps(box, m)]
+    return keep, len(merges) - len(keep)
+
+
+def shift_merges(merges, kind, top, left, bottom, right, max_cols=None):
+    """행/열/빈칸 삽입 때 병합 위치도 같이 옮김. 행/열 삽입이 병합 안쪽이면 병합이 늘어남(엑셀과 같음).
+    빈칸 삽입으로 병합이 찢어지면(일부만 밀림) 그 병합은 해제."""
+    move = _mover(kind, top, left, bottom, right)
+    out = []
+    for t, l, b, r in merges:
+        # 빈칸 삽입으로 밀리는 영역에 병합이 일부만 걸치면 찢어지므로 해제
+        if kind == 'down' and _overlaps((t, l, b, r), (top, left, 10 ** 9, right)) and \
+                not (left <= l and r <= right):
+            continue
+        if kind == 'right' and _overlaps((t, l, b, r), (top, left, bottom, 10 ** 9)) and \
+                not (top <= t and b <= bottom):
+            continue
+        nt, nl = move(t, l)                        # 병합 중간에 줄/열을 넣으면 위·왼쪽은 그대로,
+        nb, nr = move(b, r)                        # 아래·오른쪽만 밀려서 병합이 늘어남
+        if max_cols is not None and nr >= max_cols:
+            nr = max_cols - 1
+            if nl > nr:
+                continue
+        if (nt, nl) != (nb, nr):
+            out.append((nt, nl, nb, nr))
+    return out
+
+
+def _load_merges(d):
+    """파일의 "A1:C1" 목록 → [(top, left, bottom, right)]. 깨진 값·표 밖·한 칸짜리는 버림."""
+    out = []
+    for m in d.get('merges', []) or []:
+        try:
+            t, l, b, r = merge_from_str(m)
+        except Exception:
+            continue
+        if r < COLS and (t, l) != (b, r):
+            out.append((t, l, b, r))
+    return out
+
+
 # ────────────────────────────────────────────────────────────────
 #  Qt 위젯 (오른쪽 메모 패널 안에 표시)
 # ────────────────────────────────────────────────────────────────
@@ -1052,6 +1149,14 @@ class _SheetPane(QWidget):
     def styles(self, v):
         self.owner.sheets[self.idx]['styles'] = v
 
+    @property
+    def merges(self):
+        return self.owner.sheets[self.idx].setdefault('merges', [])   # 병합한 칸들 [(top, left, bottom, right)]
+
+    @merges.setter
+    def merges(self, v):
+        self.owner.sheets[self.idx]['merges'] = v
+
     def sync_tabs(self):
         """시트 목록이 바뀌면 탭 다시 그림 (현재 탭 유지)"""
         self.tabs.blockSignals(True)
@@ -1087,7 +1192,8 @@ class _SheetPane(QWidget):
     # ── 화면 ───────────────────────────────────────────────────
     def _fill(self):
         self._updating = True
-        need = max([split_ref(k)[0] for k in self.sheet.cells] + [ROWS - 1]) + 1
+        need = max([split_ref(k)[0] for k in self.sheet.cells] +
+                   [m[2] for m in self.merges] + [ROWS - 1]) + 1
         if need > self.table.rowCount():
             old = self.table.rowCount()
             self.table.setRowCount(need + 10)
@@ -1096,22 +1202,28 @@ class _SheetPane(QWidget):
                     self.table.setItem(r, c, QTableWidgetItem())
         bold = QFont(); bold.setBold(True)
         self.table.clearSpans()
+        spans = []                                   # 양식이 자동으로 넓히는 칸 (r, c, 높이, 너비)
         for ref, st in self.styles.items():          # 설명 줄은 표 전체 너비로
             if st == 'memo' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
                 if c == 0:
-                    self.table.setSpan(r, 0, 1, COLS)     # 열 너비가 같아도 다 보이도록 A~H 전체에 걸쳐 표시
+                    spans.append((r, 0, 1, COLS))         # 열 너비가 같아도 다 보이도록 A~H 전체에 걸쳐 표시
                     n = len(_wrap(self.sheet.cells[ref]).split('\n'))
                     self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * n + 8)
             elif st == 'warn' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
                 v = self.sheet.value(ref)
                 lines = sum(len(_wrap(x).split('\n')) for x in str(v).split('\n'))
-                self.table.setSpan(r, 0, 1, COLS)
+                spans.append((r, 0, 1, COLS))
                 self.table.setRowHeight(r, self.fontMetrics().lineSpacing() * lines + 10)
             elif st == 'title' and ref in self.sheet.cells:
                 r, c = split_ref(ref)
-                if c == 0: self.table.setSpan(r, 0, 1, 3)
+                if c == 0: spans.append((r, 0, 1, 3))
+        for r, c, h, w in spans:                     # 직접 병합한 칸과 겹치면 직접 병합이 우선
+            if not any(_overlaps((r, c, r + h - 1, c + w - 1), m) for m in self.merges):
+                self.table.setSpan(r, c, h, w)
+        for t, l, b, r in self.merges:
+            self.table.setSpan(t, l, b - t + 1, r - l + 1)
         for r in range(self.table.rowCount()):
             for c in range(COLS):
                 ref = f"{idx_to_col(c)}{r + 1}"
@@ -1296,6 +1408,11 @@ class _SheetPane(QWidget):
                         lambda: self._insert('col'))
             m.addAction("빈칸 아래로 삽입", lambda: self._insert('down'))
             m.addAction("빈칸 우측 삽입", lambda: self._insert('right'))
+            m.addSeparator()
+            a = m.addAction("셀 병합", self._merge)
+            a.setEnabled(h > 1 or w > 1)
+            a = m.addAction("셀 병합 해제", self._unmerge)
+            a.setEnabled(any(_overlaps(box, g) for g in self.merges))
         m.exec_(self.table.viewport().mapToGlobal(pos))
 
     # ── 행 / 열 / 빈칸 삽입 ────────────────────────────────────
@@ -1311,6 +1428,7 @@ class _SheetPane(QWidget):
             QMessageBox.information(self, "삽입할 수 없음", str(e))
             return
         self.sheet, self.styles = Sheet(cells), styles
+        self.merges = shift_merges(self.merges, kind, t, l, b, r, COLS)
         self._clip = None                  # 복사해 둔 원래 위치가 바뀌었으므로 내부 복사 정보는 버림
         self.table.clearSpans()
         for row in range(self.table.rowCount()):   # 설명 줄 높이는 _fill 이 새 위치에 다시 맞춤
@@ -1326,6 +1444,36 @@ class _SheetPane(QWidget):
         self.table.setCurrentCell(t, l)
         self.table.setRangeSelected(rng, True)
         self._show_current(); self._save()
+
+    # ── 셀 병합 ────────────────────────────────────────────────
+    def _merge(self):
+        """선택 영역을 한 칸으로 병합 (왼쪽 위 칸 내용만 남김, 엑셀과 같음)"""
+        box = self._sel_box()
+        if not box:
+            return
+        cells, styles, merges, area = merge_cells(self.sheet.cells, self.styles, self.merges, *box)
+        if area is None:
+            return
+        lost = merge_lost(self.sheet.cells, *area)
+        if lost and QMessageBox.question(
+                self, "셀 병합",
+                f"병합하면 왼쪽 위 칸({idx_to_col(area[1])}{area[0] + 1})의 내용만 남고 "
+                f"나머지 {lost}칸의 내용은 지워집니다. 계속할까요?") != QMessageBox.Yes:
+            return
+        self.sheet, self.styles, self.merges = Sheet(cells), styles, merges
+        self._clip = None
+        self._fill()
+        self.table.clearSelection()
+        self.table.setCurrentCell(area[0], area[1])
+        self._show_current(); self._save()
+
+    def _unmerge(self):
+        box = self._sel_box()
+        if not box:
+            return
+        self.merges, n = unmerge_cells(self.merges, *box)
+        if n:
+            self._fill(); self._show_current(); self._save()
 
 
 class MiniSheetWidget(QWidget):
@@ -1445,10 +1593,12 @@ class MiniSheetWidget(QWidget):
         self.sheets = self._blank_sheets()
         if d.get('sheets'):
             self.sheets = [{'name': s.get('name') or f"Sheet{i + 1}", 'sheet': Sheet(s.get('cells', {})),
-                            'styles': dict(s.get('styles', {}))} for i, s in enumerate(d['sheets'])]
+                            'styles': dict(s.get('styles', {})), 'merges': _load_merges(s)}
+                           for i, s in enumerate(d['sheets'])]
         elif d.get('cells'):                        # 예전 파일 (시트 1장) → Sheet1
             self.sheets[0]['sheet'] = Sheet(d['cells'])
             self.sheets[0]['styles'] = dict(d.get('styles', {}))
+            self.sheets[0]['merges'] = _load_merges(d)
         self.lang = d.get('lang', 'ko')
         self.btn_lang.setText("🌐 한글" if self.lang == 'en' else "🌐 English")
         self.lbl_saved.setText("" if path else "⚠ 파일 저장 전이라 보관되지 않음")
@@ -1477,6 +1627,8 @@ class MiniSheetWidget(QWidget):
                     out.append({'name': s['name'], 'cells': cells,
                                 'styles': {k: v for k, v in s['styles'].items()
                                            if k in cells or v == 'input'}})
+                    if s.get('merges'):
+                        out[-1]['merges'] = [merge_to_str(m) for m in s['merges']]
                 with open(self.path, 'w', encoding='utf-8') as f:
                     json.dump({'sheets': out, 'lang': self.lang}, f, ensure_ascii=False, indent=1)
             elif os.path.exists(self.path):
