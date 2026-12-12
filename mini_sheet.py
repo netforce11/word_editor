@@ -87,6 +87,8 @@ def tokenize(src: str):
     while pos < len(src):
         m = _TOKEN.match(src, pos)
         if not m or m.end() == pos:
+            if src.startswith('#REF', pos):
+                raise FormulaError("#REF 지워진 칸 참조")
             raise FormulaError(f"알 수 없는 문자: {src[pos:pos+5]}")
         pos = m.end()
         kind = m.lastgroup
@@ -774,6 +776,91 @@ def insert_cells(cells, styles, kind, top, left, bottom, right, max_cols=None):
     return new_cells, new_styles
 
 
+# ── 행/열 삭제 (Qt 없이 테스트 가능) ──────────────────────────────
+def _deleter(lo, hi):
+    """lo~hi 줄(또는 열)을 지울 때 번호 i → 새 번호. 지워지는 줄이면 None."""
+    n = hi - lo + 1
+    return lambda i: i if i < lo else (None if i <= hi else i - n)
+
+
+def _shrink(a, z, lo, hi):
+    """a~z 구간에서 lo~hi 를 지운 뒤의 구간. 통째로 지워지면 None (엑셀처럼 범위가 줄어듦)."""
+    pos = _deleter(lo, hi)
+    na = pos(a)
+    nz = pos(z)
+    na = lo if na is None else na              # 시작 줄이 지워지면 바로 다음 줄부터
+    nz = lo - 1 if nz is None else nz          # 끝 줄이 지워지면 바로 앞 줄까지
+    return (na, nz) if na <= nz else None
+
+
+def delete_refs(raw, kind, lo, hi):
+    """행/열 삭제 때 수식 주소 고침. 지운 칸을 가리키면 #REF, 범위는 줄어들고 통째로 지워지면 #REF."""
+    if not raw.startswith('='):
+        return raw
+    pos = _deleter(lo, hi)
+
+    def one(ref):
+        r, c = split_ref(ref)
+        if kind == 'row':
+            r = pos(r)
+        else:
+            c = pos(c)
+        return None if r is None or c is None else f"{idx_to_col(c)}{r + 1}"
+
+    def sub(m):
+        if not m.group(2):
+            return one(m.group(1)) or '#REF'
+        (r1, c1), (r2, c2) = split_ref(m.group(1)), split_ref(m.group(2))
+        r1, r2, c1, c2 = min(r1, r2), max(r1, r2), min(c1, c2), max(c1, c2)
+        if kind == 'row':
+            span = _shrink(r1, r2, lo, hi)
+            if span is None:
+                return '#REF'
+            r1, r2 = span
+        else:
+            span = _shrink(c1, c2, lo, hi)
+            if span is None:
+                return '#REF'
+            c1, c2 = span
+        return f"{idx_to_col(c1)}{r1 + 1}:{idx_to_col(c2)}{r2 + 1}"
+    return '=' + _FORMULA_REF.sub(sub, raw[1:])
+
+
+def delete_cells(cells, styles, kind, top, left, bottom, right):
+    """선택 영역이 걸친 행('row') 또는 열('col')을 통째로 지우고 아래/오른쪽 내용을 당김.
+    수식의 셀 주소도 같이 고침. 반환: (새 cells, 새 styles)."""
+    lo, hi = (top, bottom) if kind == 'row' else (left, right)
+    pos = _deleter(lo, hi)
+    new_cells, new_styles = {}, {}
+    for src, dst in ((cells, new_cells), (styles, new_styles)):
+        for ref, v in src.items():
+            r, c = split_ref(ref)
+            if kind == 'row':
+                r = pos(r)
+            else:
+                c = pos(c)
+            if r is not None and c is not None:
+                dst[f"{idx_to_col(c)}{r + 1}"] = v
+    new_cells = {k: delete_refs(v, kind, lo, hi) for k, v in new_cells.items()}
+    return new_cells, new_styles
+
+
+def delete_merges(merges, kind, top, left, bottom, right):
+    """행/열 삭제 때 병합도 줄이거나 당김. 통째로 지워지거나 한 칸만 남으면 없앰."""
+    lo, hi = (top, bottom) if kind == 'row' else (left, right)
+    out = []
+    for t, l, b, r in merges:
+        if kind == 'row':
+            span = _shrink(t, b, lo, hi)
+            box = span and (span[0], l, span[1], r)
+        else:
+            span = _shrink(l, r, lo, hi)
+            box = span and (t, span[0], b, span[1])
+        if box and (box[0], box[1]) != (box[2], box[3]):
+            out.append(box)
+    return out
+
+
 # ── 셀 병합 (Qt 없이 테스트 가능) ─────────────────────────────────
 #  병합 하나 = (top, left, bottom, right) 0부터 세는 행/열. 파일에는 "A1:C1" 문자열로 저장.
 def _overlaps(a, b):
@@ -1409,6 +1496,11 @@ class _SheetPane(QWidget):
             m.addAction("빈칸 아래로 삽입", lambda: self._insert('down'))
             m.addAction("빈칸 우측 삽입", lambda: self._insert('right'))
             m.addSeparator()
+            m.addAction(f"한 줄 삭제 ({h}줄)" if h > 1 else "한 줄 삭제",
+                        lambda: self._delete('row'))
+            m.addAction(f"한 열 삭제 ({w}열)" if w > 1 else "한 열 삭제",
+                        lambda: self._delete('col'))
+            m.addSeparator()
             a = m.addAction("셀 병합", self._merge)
             a.setEnabled(h > 1 or w > 1)
             a = m.addAction("셀 병합 해제", self._unmerge)
@@ -1442,6 +1534,34 @@ class _SheetPane(QWidget):
         else:
             rng = QTableWidgetSelectionRange(t, l, b, r)
         self.table.setCurrentCell(t, l)
+        self.table.setRangeSelected(rng, True)
+        self._show_current(); self._save()
+
+    # ── 행 / 열 삭제 ───────────────────────────────────────────
+    def _delete(self, kind):
+        """선택 영역이 걸친 행/열을 통째로 지우고, 아래/오른쪽 내용을 당기며 수식 주소도 고침"""
+        box = self._sel_box()
+        if not box:
+            return
+        t, l, b, r = box
+        cells, styles = delete_cells(self.sheet.cells, self.styles, kind, t, l, b, r)
+        self.sheet, self.styles = Sheet(cells), styles
+        self.merges = delete_merges(self.merges, kind, t, l, b, r)
+        self._clip = None                  # 복사해 둔 원래 위치가 바뀌었으므로 내부 복사 정보는 버림
+        self.table.clearSpans()
+        for row in range(self.table.rowCount()):   # 설명 줄 높이는 _fill 이 새 위치에 다시 맞춤
+            self.table.setRowHeight(row, self.table.verticalHeader().defaultSectionSize())
+        self._fill()
+        self.table.clearSelection()
+        last_r = self.table.rowCount() - 1
+        if kind == 'row':
+            t = min(t, last_r)
+            rng = QTableWidgetSelectionRange(t, 0, t, COLS - 1)
+            self.table.setCurrentCell(t, l)
+        else:
+            l = min(l, COLS - 1)
+            rng = QTableWidgetSelectionRange(0, l, last_r, l)
+            self.table.setCurrentCell(t, l)
         self.table.setRangeSelected(rng, True)
         self._show_current(); self._save()
 
