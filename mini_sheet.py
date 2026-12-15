@@ -419,6 +419,36 @@ def fmt_value(v):
     return f"{v:,.4f}".rstrip('0').rstrip('.')
 
 
+def selection_stats(sheet, boxes):
+    """선택 영역 요약 (엑셀 오른쪽 아래처럼).
+    boxes: [(top, left, bottom, right), ...] — Ctrl+클릭으로 겹쳐도 한 칸은 한 번만 셈.
+    반환: (개수, 숫자 개수, 합계) — 개수는 비어 있지 않은 칸, 합계는 숫자 칸만 (오류·글자는 제외).
+    칸 전체를 훑지 않고 내용이 있는 칸만 보므로 열 전체를 선택해도 가볍다."""
+    count = nums = 0
+    total = 0.0
+    for ref in sheet.cells:
+        r, c = split_ref(ref)
+        if not any(t <= r <= b and l <= c <= rt for t, l, b, rt in boxes):
+            continue
+        v = sheet.value(ref)
+        if v is None or v == '':
+            continue
+        count += 1
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            nums += 1
+            total += v
+    return count, nums, total
+
+
+def stats_text(count, nums, total):
+    """상태 표시 문구: '평균: 2  개수: 3  합계: 6' (숫자가 없으면 개수만)"""
+    if count == 0:
+        return ''
+    if nums == 0:
+        return f"개수: {count}"
+    return f"평균: {fmt_value(total / nums)}    개수: {count}    합계: {fmt_value(total)}"
+
+
 # ────────────────────────────────────────────────────────────────
 #  옵션 매수 양식 (엑셀처럼 라벨 / 입력칸 / 수식칸)
 # ────────────────────────────────────────────────────────────────
@@ -1210,7 +1240,12 @@ class _SheetPane(QWidget):
         btn_add.setStyleSheet("QPushButton{border:none;padding:0;color:#444;font-size:16px;font-weight:700;}"
                               "QPushButton:hover{background:#e0e0e0;}")
         btn_add.clicked.connect(lambda: self.owner.add_sheet(self))
-        bl.addWidget(self.tabs); bl.addWidget(btn_add); bl.addStretch()
+        # 오른쪽 아래: 여러 칸을 선택하면 평균 / 개수 / 합계 (엑셀 상태 표시줄처럼)
+        self.lbl_stats = QLabel("")
+        self.lbl_stats.setStyleSheet("color:#444;font-size:11px;padding:0 6px;")
+        self.lbl_stats.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_stats.setToolTip("선택한 칸의 평균 · 개수(비어 있지 않은 칸) · 합계(숫자 칸)")
+        bl.addWidget(self.tabs); bl.addWidget(btn_add); bl.addStretch(); bl.addWidget(self.lbl_stats)
         lay.addWidget(bar)
 
         for r in range(ROWS):
@@ -1218,6 +1253,7 @@ class _SheetPane(QWidget):
                 self.table.setItem(r, c, QTableWidgetItem())
         self.table.itemChanged.connect(self._on_changed)
         self.table.currentCellChanged.connect(lambda *_: self._show_current())
+        self.table.itemSelectionChanged.connect(self._show_stats)
 
     # ── 보여줄 시트 (MiniSheetWidget.sheets 의 한 장) ──
     @property
@@ -1380,6 +1416,14 @@ class _SheetPane(QWidget):
             return
         ref = f"{idx_to_col(c)}{r + 1}"
         self.lbl_cell.setText(f"{ref}:  {self.sheet.cells.get(ref, '')}")
+        self._show_stats()
+
+    def _show_stats(self):
+        """선택이 두 칸 이상일 때만 합계 표시 (한 칸이면 엑셀처럼 비움)"""
+        boxes = [(g.topRow(), g.leftColumn(), g.bottomRow(), g.rightColumn())
+                 for g in self.table.selectedRanges()]
+        cells = sum((b - t + 1) * (r - l + 1) for t, l, b, r in boxes)
+        self.lbl_stats.setText(stats_text(*selection_stats(self.sheet, boxes)) if cells > 1 else '')
 
     def eventFilter(self, obj, e):
         if obj is self.table and e.type() == QEvent.FocusIn:
